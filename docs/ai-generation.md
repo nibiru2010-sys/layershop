@@ -100,7 +100,7 @@ that (see *Regions*).
 - **Change** changes the picture as the prompt says. With a selection only that part changes, and
   the rest stays exactly as it was; without one the whole picture is changed. It lists the models
   that edit or inpaint, and how the model is asked follows from the model:
-  - an **edit model** (Qwen Image 2.1, FIBO 2, MiniMax H3 Image, Ming Image, Qwen Image Edit, FLUX.2, the cloud models) is shown the
+  - an **edit model** (Qwen Image 2.1, FIBO 2, MiniMax H3 Image, SenseNova U1.6, Ming Image, Qwen Image Edit, FLUX.2, the cloud models) is shown the
     picture and told what to change: "make the jacket red leather". See *Changing by
     instruction*.
   - an **inpainting model** (FLUX.1 Fill, Qwen Image with the InstantX ControlNet, or a model
@@ -401,7 +401,7 @@ and renders a new one from it; the result is a new layer, and the source is not 
 - **Image 2, Image 3, …** are pictures the instruction may refer to, chosen from the same list
   (open a file to refer to it). Name them in the instruction as the rows do. A document keeps up
   to fifteen, and their chips wrap onto more rows; most models take three, Qwen Image Edit two
-  and MiniMax H3 Image fifteen. When the document keeps more than the model takes, @mention the
+  SenseNova U1.6 four and MiniMax H3 Image fifteen. When the document keeps more than the model takes, @mention the
   ones to send (Generate says so). They are sent at their own size, brought to between a quarter
   of a megapixel and one.
 - **Quality** (Advanced) is how much of a local model's schedule to run: **Draft** about a quarter of its
@@ -410,7 +410,7 @@ and renders a new one from it; the result is a new layer, and the source is not 
 - **Alpha Channel** as on Create (cloud models that support it; an edit with Ming Image comes
   back opaque).
 - The models offered are the ones that edit: **Qwen Image 2.1**, **FIBO 2**, **MiniMax H3 Image**,
-  **Ming Image** and **FLUX.2** (which also generate), **Qwen Image Edit** 2509 / 2511 (which do nothing else; Scan Server adds them, with
+  **SenseNova U1.6**, **Ming Image** and **FLUX.2** (which also generate), **Qwen Image Edit** 2509 / 2511 (which do nothing else; Scan Server adds them, with
   their four-step Lightning LoRA when the server has it), and cloud models (OpenAI's image edit
   endpoint, Gemini with the pictures attached).
 - An all-in-one Qwen Image Edit merge (one file with the diffusion model, text encoder and VAE,
@@ -509,6 +509,151 @@ Not offered: **BEN2** and **FeyNoBg** are not loadable by ComfyUI's native node,
 that runs them is GPL-3.0. **BiRefNet HR-matting** loads, but the native node runs it at 1024 px
 rather than the 2048 px it was trained at, so it needs a side-by-side test first.
 
+## Upscaling (Edit › Upscale, Image › AI Upscale)
+
+Makes the active pixel layer, or every pixel layer of the image, 2, 3 or 4 times larger on this
+computer, with detail a model adds instead of the blur of resampling. It runs on nodes that ship
+with ComfyUI (Kandinsky ImageSR and Steppe on pinned node packs, below); nothing is uploaded. One undo takes
+it away. Image › AI Upscale… opens the tab on the whole image.
+
+Under the model menu, a card says what the chosen model is for; a non-commercial one adds a warning
+line with its licence, and **Compare the models** opens the website's guide to them
+(`links::UPSCALE_GUIDE`; also on the Preferences page). Errors on the AI pages and in the setup
+show on a dark red card with an alert mark (white text, at least 7:1 contrast), selectable to copy.
+
+A running AI job's bar fills only while its message counts the work ("step 6 of 20", "tile 3 of
+6"). Starting the engine, loading a model and waiting on a server can't say how far they are: the
+bar shows a band gliding left and right instead, in the panels and in the job's progress card
+(which then shows no percentage).
+
+**Upscale** chooses the target: **Layer: <the active layer's name>** or **Whole image**. For one
+layer, **Result** says what grows:
+
+- **Grow the image** (the default): the canvas and every layer scale as Image › Image Size does
+  (Lanczos), and this layer then takes the model's colours. What a user of other editors expects
+  from "upscale": the picture gets bigger.
+- **Layer only**: the layer alone gets larger on the same canvas, around its centre, as Free
+  Transform would scale it. A position-locked layer is refused before the model runs.
+- **Free scale**: a scale-only box opens on the layer (Content-Aware Scale's box: handles, X, Y, W
+  and H in the options bar, no rotate, skew or warp). Drag it to any size, to another
+  aspect ratio too, and press Enter (or Upscale in the panel; Esc or Cancel closes it). The model
+  runs at the smallest of its scales that reaches the box along the side that grows most (its
+  largest past that), and Lanczos takes the result onto the box. A box no larger than the layer
+  runs nothing and says so. The options bar and the panel say which scale the model will run at.
+  Closed (Esc, another tool), **Show Scale Transform** under Result brings it back. While the model
+  runs, the resampled preview stays where the box put it, without the box, until the result lands;
+  a refused run opens the box again.
+  For agents: `ai.upscale {"result":"free","x","y","width","height"}` (with `from`, the frame
+  mapped onto the box; without, what the layer shows). The box frames what the layer shows: its
+  pixels at least 2 % opaque, so a faint haze a cut-out left over the canvas doesn't stretch it.
+- **AI in Free Transform**: Free Transform's task bar has an **AI** toggle, greyed out until an
+  upscale model is installed or when the box isn't one whole pixel layer without a selection. With
+  AI on, Done on a box that makes the layer larger runs the same free scale onto the box (a smaller
+  box is an ordinary transform), and the box only scales: turns, flips, skew and warp are refused
+  until AI is off. The **⋯** beside it picks the model from the installed ones, or opens
+  Preferences › Generative AI › Upscale, whose radio buttons choose the same model
+  (`integrations.ai.upscale.transformModel`); the toggle is kept (`transformAi`). The panel's
+  Free scale opens the box with AI on and its own model and creativity. With Free scale chosen,
+  the panel's model and Free Transform's are one choice: picking it in the panel sets the
+  preferences', picking it in the preferences or the ⋯ menu sets the panel's (an installed model
+  only; one not installed yet stays the panel's, for its install prompt).
+
+**Whole image** upscales every pixel layer, hidden ones and those in groups too. Type, shapes and
+smart objects grow with Image Size's rules and lose no detail, since they are drawn again at the
+new size. An image with no pixel layer is refused and pointed at Image Size.
+
+| Model | Kind | Size | Licence |
+|---|---|---|---|
+| SeedVR2 3B (default) | Restores as it enlarges: one diffusion step, faces kept | 3.46 GB, plus its 501 MB VAE | Apache-2.0 |
+| SeedVR2 7B | The same, more faithful; a 12 GB card | 8.33 GB, plus the VAE | Apache-2.0 |
+| Kandinsky ImageSR 2.0 | Restores, 2× or 4×, from faithful to creative; a 12 GB card | 10.25 GB, plus the FLUX.1 VAE (335 MB) | MIT (the VAE Apache-2.0) |
+| Steppe | Adds detail in one quick step on FLUX.2 VAE latents, 2× or 4×; for pictures from 256 px up | 385 MB, plus the FLUX.2 VAE (336 MB) | MIT (the VAE Apache-2.0) |
+| Nomos WebPhoto (RealPLKSR) | Fast: photos from the web or a phone, cleans compression | 30 MB | CC-BY-4.0 |
+| Nomos HAT-L | Fast: the sharpest of the networks, slower than the others | 165 MB | CC-BY-4.0 |
+| Real-ESRGAN x4plus | Fast: anything, on a small card | 67 MB | BSD-3-Clause |
+| NomosUni SPAN | The fastest and smallest | 4.5 MB | CC-BY-4.0 |
+| UltraSharp V2 (optional) | Fast: AI art, illustrations, renders | 140 MB | CC BY-NC-SA 4.0 |
+| SUPIR (optional) | Invents new texture with SDXL: the most detail, can change faces | 2.66 GB, plus SDXL base 1.0 (6.94 GB) | SUPIR licence: non-commercial |
+
+The networks run on `UpscaleModelLoader` and `ImageUpscaleWithModel` (Spandrel). All of them are
+4×; at 2× or 3× ComfyUI scales the 4× answer down with Lanczos. SeedVR2 runs as ComfyUI's own
+template does (`SeedVR2Preprocess`, tiled VAE, `SeedVR2Conditioning`, one Euler step), with its
+colours matched back to the picture's in Lab, which also keeps tiles in agreement. SUPIR is
+ComfyUI's native `ModelPatchLoader` and `SUPIRApply` on SDXL base 1.0, with Kijai's pruned
+safetensors of SUPIR-v0Q (the authors' file is a pickle), 30 steps of DPM++ 2M Karras at CFG 4 and
+a fixed quality prompt.
+
+**Kandinsky ImageSR 2.0** (Kandinsky Lab, November 2026) is a one-step diffusion upscaler at 2× or
+4× without a text encoder. Its **Creativity** slider, Faithful to Creative, picks one of the model's
+nine calibrated levels (0 to 8, 4 by default, `creativity` in `ai.upscale`): faithful keeps faces,
+fine detail and lettering; creative lets it add texture of its own. ComfyUI has no nodes for it
+(its baked per-timestep tables replace the text tower, and 0.45.0's Kandinsky 5 loader can't read
+it), so it runs on the community pack **KSR-Unofficial** (the-aSak, MIT; `KandinskySRModelLoader`
+and `KandinskySRUpscale`, on ComfyUI's own memory management, no Python packages of its own). Its
+weights are hmdlsk's single-file merge of the official release, byte for byte, and the VAE is the
+FLUX.1 one Z-Image already pins.
+
+Its node pack is one of the two installs that add code to the engine (Steppe's is the other). Its
+files come from `raw.githubusercontent.com`, which the downloader allows beside Hugging Face and
+GitHub releases; each is checked against its pin. The fork owner chose it (2026-11-28) over a
+GPL-3.0 pack, which the clean-room rule keeps us from reading. The pack is pinned in
+`photocraft_aigen::upscale::KSR_NODES`: one commit, and each of its ten runtime files with its size
+and SHA-256 (pictures, workflows and tools are not installed). It was read before it was pinned: it
+imports only torch, safetensors, tqdm and ComfyUI, loads weights with `safe_load`, reaches no
+network and writes no file. Pin a new commit only after reading it again. The pinned pack is never
+in the weights manifest, which stays weights-only. Install puts it under `custom_nodes/` of each
+engine File › Set Up Local AI installed and stops the running engine, so the next upscale starts it
+with the nodes; an engine upgrade shows Kandinsky as not installed until Install fetches the pack
+again. A ComfyUI of the user's own gets no nodes from LayerShop: Install says to add KSR-Unofficial
+with its manager, and a run without it says so too.
+
+**Steppe** (TensorForger, November 2026, MIT) is a small generative upscaler that works on the
+latents of the FLUX.2 VAE rather than on pixels. The engine encodes the tile (`VAEEncode`), runs one
+`SteppeUpscaleLatent` pass for 2× or two on the latent for 4×, and decodes once (`VAEDecode`; a
+tiled decode took about three times as long).
+Each pass is one step at the maker's recommended detail (`hff` 0.9); there is no slider. The answer
+drifts in colour and contrast, so it is matched back to the picture's in Lab, as SeedVR2's is. It uses the
+200M one-step weights and runs on its maker's node pack **ComfyUI-Steppe** (MIT), pinned in
+`photocraft_aigen::upscale::STEPPE_NODES` and installed as Kandinsky's is. The pack was read before
+it was pinned: it imports only torch, safetensors and ComfyUI. It would reach Hugging Face to fetch
+a missing released model, or to look for a newer one whenever a file under its released name is
+loaded, so the weights are saved as `latent_upscale_models/steppe_flux2_200M_1step.safetensors`,
+a name of LayerShop's own, and it does neither.
+
+What it does here (2026-11-29, one portrait): from 256 px up it keeps a face; on a 128 px one it
+breaks the eyes, nose and mouth, at 2× as at 4×, where SeedVR2 restores them. Enlarging such a
+picture first only gives a blur. So under 256 px on its shorter side (`UpscaleModel::min_side`)
+the panel's model card and Free Transform's note warn, and `ai.upscale` returns a `warning`; it
+runs all the same. The maker reports that small text is a weak spot too (not tried
+here).
+
+**How a layer is sent.** A model has no transparency and a card has a limit, so the engine sends
+the layer a tile at a time: up to 4096 px of answer for a network (ComfyUI tiles again inside),
+2048 for SeedVR2 and Steppe, 1280 for SUPIR. Tiles overlap by 16 px (networks) or 32 px (diffusion) of the
+picture sent, are blended across the overlap, and are sent at the same seed. Each tile is the
+layer's colours with its empty part filled by the colours around it, its sides padded to multiples
+of 16 so neither SeedVR2 nor SDXL changes its size. The model's answer gives only the colours:
+transparency, the layer mask, a vector mask, effects, blending and clipping are what resampling or
+the transform makes of them, so any layer can be upscaled. Any colour mode and depth too: the model
+sees 8-bit sRGB, and its colours are written back in the layer's own mode and depth. With Grow the
+image, only what shows on the canvas goes to the model; pixels past the canvas are resampled.
+
+The models are installed from Preferences › Generative AI › Upscale, pinned with checksums in the
+setup's manifest (they are not in the wizard's presets). The engine reads three more folders for
+them, `upscale_models`, `model_patches` and `latent_upscale_models`; an engine installed before
+gets its model paths rewritten on the first upscale, as Remove BG does.
+
+UltraSharp V2 and SUPIR are outside the Craft licence allowlist. They are in this fork at the fork
+owner's decision (2026-11-27), optional and never the default, marked non-commercial in the panel
+and on the page. Do not propose them upstream without a maintainer's approval.
+
+Not offered: **VOSR 2.0** needs custom nodes. The 4× **UltraSharp** (V1) is the same licence as V2
+and superseded by it.
+
+The way a layer is sent (colours filled where it is empty, transparency taken from the layer) and
+the use of ComfyUI's built-in upscale nodes come from Daniel's upscale proposal (fork PR #13, by
+@danielveresbelgium), reused with his permission. Thank you, Daniel.
+
 ## LoRAs
 
 A LoRA is a small file of changes to a model's weights that steers it to a style, a character or
@@ -594,8 +739,9 @@ dialog: the editor stays usable beside it.
   arrives wrong is fetched once more, then refused with both checksums in the message.
 - **Shared files are downloaded once** (Ideogram 4 uses Qwen Image 2.1's text encoder), and the
   totals count them once: Light 13.0 GB, Starter 18.5 GB, Recommended 44.1 GB, Everything
-  239.8 GB. FIBO 2 Dev (13.6 GB alone, 8.4 GB beside FLUX.3 Klein) and MiniMax H3 Image
-  (49.3 GB, sharing no file) are offered unticked: only Everything has them.
+  258.3 GB. FIBO 2 Dev (13.6 GB alone, 8.4 GB beside FLUX.3 Klein), MiniMax H3 Image
+  (49.3 GB, sharing no file) and SenseNova U1.6 (18.4 GB, sharing no file) are offered
+  unticked: only Everything has them.
 - **A small card starts on Light.** With less than 16 GB of video memory
   (`photocraft_aisetup::manifest::LIGHT_BELOW_VRAM_GB`), the Models step starts on the Light
   preset, MOSS Image (13.0 GB, Apache 2.0, ungated), and lists it first; larger cards and
@@ -646,7 +792,7 @@ dialog: the editor stays usable beside it.
     links to Hugging Face's settings, where the app is revoked. **How does this work?** links to
     <https://layershop.aardvarkstudios.net/hugging-face/>.
 - **The engine** is ComfyUI's official Windows portable build, pinned by version and sha256
-  (0.45.0 today, since 2026-11-12 for MiniMax H3 Image; 0.43.0 before, for FIBO 2; 0.42.1 before that, for MOSS Image; NVIDIA, NVIDIA with CUDA 12.6 for older cards and drivers, AMD and Intel
+  (0.46.0 today, since 2026-12-01 for SenseNova U1.6; 0.45.0 before, for MiniMax H3 Image; 0.43.0 before that, for FIBO 2; 0.42.1 before that, for MOSS Image; NVIDIA, NVIDIA with CUDA 12.6 for older cards and drivers, AMD and Intel
   builds, the last two untested). It is unpacked in pure Rust; the archive is refused whole if
   any entry would land outside the engine folder. It gets a port of its own (8190 or the next
   free one), so it never collides with a ComfyUI on 8188 or ComfyUI Desktop on 8000, and it is
@@ -663,14 +809,14 @@ dialog: the editor stays usable beside it.
   ComfyUI's release tags: the newest of its architecture, its nodes and its weight format):
   Ernie 0.19.0, HiDream O1 0.21.1, Ideogram 4 0.24.0, Z-Image Turbo and Krea 2 0.27.0 (int8
   weights), Qwen Image 2.1 0.37.0, Ming Image 0.38.0, FLUX.3 Klein 0.41.0, MOSS Image 0.42.0,
-  FIBO 2 0.43.0, MiniMax H3 Image 0.45.0. None may be later than the pinned engine (the manifest is refused otherwise).
+  FIBO 2 0.43.0, MiniMax H3 Image 0.45.0, SenseNova U1.6 0.46.0. None may be later than the pinned engine (the manifest is refused otherwise).
   The version is what the ComfyUI says when Connect reaches it (`ai.comfyModels` › `version`),
   else, before that, what the first look found (the running one's `/system_stats`, or the
   installed ComfyUI Desktop's `comfyui_version.py`; the first screen's row reads "ComfyUI 0.41.0
   detected"). When it is older than the pinned engine, the Your ComfyUI screen says so under
   the address, names the offered models it can't run with the version each needs, and says
   other features may not work, to update ComfyUI or install a new one instead; the Models page
-  says "needs ComfyUI 0.45.0 (yours is 0.41.0)" beside each such model. They can still be
+  says "needs ComfyUI 0.46.0 (yours is 0.41.0)" beside each such model. They can still be
   ticked: ComfyUI can be updated later. A version that can't be read claims nothing.
 - **Its models folder is filled in.** The folders a ComfyUI reads models from come from the
   ComfyUI itself when it runs (`GET /experiment/models`), else from how it is started: its base
@@ -775,8 +921,8 @@ ones follow as that comparison left them (our own judgement: the board ranks one
 
 | Model | Runs | Settings |
 |---|---|---|
-| GPT Image 2.5 Sunburst | OpenAI | quality auto, 1 MP |
-| GPT Image 2.5 Flare | OpenAI | quality auto, 1 MP |
+| GPT Image 2.6 Sunburst | OpenAI | quality auto, 1 MP |
+| GPT Image 2.6 Flare | OpenAI | quality auto, 1 MP |
 | Grok Imagine Image 2.0 | xAI | quality auto, 1K |
 | Nano Banana 2 (`gemini-3.1-flash-image-preview`) | Google Gemini | 1K |
 | FLUX 3 Image | Black Forest Labs | 1K |
@@ -789,10 +935,11 @@ ones follow as that comparison left them (our own judgement: the board ranks one
 | MOSS Image | local | 25 steps, CFG 2.5, `er_sde`, the selection's own size |
 | FIBO 2 Dev | local | 50 steps, CFG 5, structured negative, 1 MP |
 | MiniMax H3 Image | local | 6 steps, CFG 1, 4 MP |
+| SenseNova U1.6 | local | Turbo LoRA, 8 steps, CFG 1, 4 MP |
 | Ideogram 4 | local | 28 steps, CFG 5, shift 5, 1 MP |
 | HiDream O1 | local | 40 steps, CFG 5, `dpmpp_2m_sde_gpu`, noise scale 8, its trained sizes; prompt written by Gemma 4, result refined by Z-Image Turbo at 0.35 |
 | Ernie Image Turbo | local | 8 steps, CFG 1, 2 MP |
-| Ming Image 0.1 Design | local | 12 steps, CFG 1, 2 MP |
+| Ming Image 0.2 Design | local | 12 steps, CFG 1, 2 MP |
 
 **In the panel** the model list is in two sections, headed **Cloud API** and **Local Models**;
 the names are the models' own, and so is the tag in the name of the layer a generation lands on.
@@ -848,10 +995,11 @@ loads. The workflows follow ComfyUI's own text-to-image templates and use only b
 | Ideogram 4 | diffusion model + unconditional model, text encoder (`ideogram4`), VAE | AuraFlow shift, dual-model guider |
 | Qwen Image | diffusion model, text encoder (`qwen_image`, Qwen 2.5 VL), VAE | AuraFlow shift, KSampler |
 | Qwen Image 2.1 | diffusion model, text encoder (`qwen_image`, Qwen 3 VL 8B), the 2.1 VAE | its own prompt node, KSampler; edges in multiples of 32 |
-| Ming Image (0.1 Design) | diffusion model, text encoder (`qwen_image`, Ling mini 2.0), its own VAE | FLUX shift by size, a guider without CFG, 12 steps; see below |
+| Ming Image (0.2 Design) | diffusion model, text encoder (`qwen_image`, Ling mini 2.0), its own VAE | FLUX shift by size, a guider without CFG, 12 steps; see below |
 | MOSS Image (SFT, Base) | diffusion model, text encoder (`moss_image`, Qwen 3.5 9B), the small FLUX.2 VAE | skip layer guidance (layer 22), KSampler; a layout prompt; see below |
 | FIBO 2 (Dev, Edit Turbo) | diffusion model, text encoder (`fibo2`, Qwen 3 VL 4B), the FLUX.2 VAE | its own prompt node, KSampler; see below |
 | MiniMax H3 Image | diffusion model, text encoder (`minimax`, Qwen 3 VL 32B), its own VAE | its own conditioning node, KSampler; edges in multiples of 32; see below |
+| SenseNova U1.6 | one checkpoint, its 8-step LoRA | KSampler (Turbo: 8 steps, CFG 1); edits through its own conditioning node; edges in multiples of 32; see below |
 | FLUX.1 Fill (inpainting only) | diffusion model, two text encoders, VAE | Inpaint Model Conditioning, FLUX guidance, KSampler |
 | Qwen Image + InstantX ControlNet (inpainting only) | diffusion model, text encoder (`qwen_image`), VAE, ControlNet | ControlNet Inpainting Apply, AuraFlow shift, KSampler |
 | Checkpoint (SD / SDXL) | one checkpoint | KSampler |
@@ -906,7 +1054,7 @@ error that says so and the document is untouched. Rewording the prompt is the on
   the timeout in Preferences › Generative AI if yours is lower. Neither is used when the model
   is given a picture.
 
-**Ming Image** (0.1 Design, from inclusionAI) is made for layouts with text: pages, posters,
+**Ming Image** (0.2 Design, from inclusionAI) is made for layouts with text: pages, posters,
 UI screens, logos. Put the copy you want rendered in quotes. It follows ComfyUI's two Ming
 templates, and differs from the other models in four ways:
 
@@ -940,7 +1088,11 @@ Tried against ComfyUI 0.39 (RTX 4090, models loaded): text to image in 3 s at 10
 14 s at 2048 × 2048; an edit that recolours two buttons and replaces a headline in 17 s, with
 the rest of the page unchanged; a restyle at 60% in 22 s. Ticked **Supports inpainting**, it
 replaced a cup with a teapot inside a selection, in the scene's light, at 80% and 100% strength
-(two tries, one picture).
+(two tries, one picture). These figures, and the transparency counts above, are from 0.1 Design.
+0.2 Design (November 2026) has the same architecture, configuration and VAE, so it is driven the
+same way; inclusionAI's own code shows it only for text to image, and its edits and transparent
+backgrounds have not been tried here yet. A 0.1 Design file already on the server is still found
+by Scan Server and runs as before.
 
 **MOSS Image** (from OpenMOSS, Apache 2.0) renders text to image from a *layout prompt*: JSON
 that describes the whole picture and places what it describes in boxes on the canvas. That suits
@@ -979,7 +1131,7 @@ rewriting the prompt as a caption), which can rewrite a layout away.
 
 MOSS Image came to ComfyUI on 2026-10-16, after its 0.41.0 release, so it needs a later
 ComfyUI (ComfyUI Desktop has it); an older server rejects its text encoder type, and the error
-says to update. The Local AI setup pins ComfyUI 0.45.0, which has it, and offers it (the Light
+says to update. The Local AI setup pins ComfyUI 0.46.0, which has it, and offers it (the Light
 preset on a small card); Scan Server finds it on a ComfyUI that has its files (`moss_image_sft_…` or
 `moss_image_base_…`, `qwen3.5_9b_w4a8_gptq…`, `flux2-vae_small…`).
 
@@ -1017,7 +1169,7 @@ of a white canvas, margins selected, "extend the photo outwards" came back with 
 meadow all round and no seam, in 54 s (one seed).
 
 FIBO 2 came to ComfyUI with its 0.43.0 release: an older server rejects its prompt node, and
-the error says to update. The Local AI setup (pinned at 0.43.0 for it, 0.45.0 since) offers FIBO 2 Dev unticked (only
+the error says to update. The Local AI setup (pinned at 0.43.0 for it, 0.46.0 since) offers FIBO 2 Dev unticked (only
 the Everything preset has it), from Comfy-Org's repack (`Comfy-Org/Fibo-2.0`, which ComfyUI's
 template downloads): Bria's own repository holds only the diffusers weights, behind a form. Its
 row says "non-commercial use only" and links Bria's page. The weights are licensed CC BY-NC 4.0
@@ -1045,8 +1197,8 @@ It follows ComfyUI's MiniMax H3 Image templates (Text to Image, Image Edit):
   rewriting the prompt as a detailed caption); use the panel's Enhance instead.
 
 MiniMax H3 Image came to ComfyUI with its 0.45.0 release (2026-11-10): an older server rejects
-its conditioning node, and the error says to update. The Local AI setup pins 0.45.0 for it
-(2026-11-12) and offers it unticked (only Everything has it), with the files of ComfyUI's
+its conditioning node, and the error says to update. The Local AI setup pinned 0.45.0 for it
+(2026-11-12; 0.46.0 since 2026-12-01) and offers it unticked (only Everything has it), with the files of ComfyUI's
 templates from `Comfy-Org/MiniMax-H3-Image` (ungated, as MiniMax's own repository is): 49.3 GB,
 none shared with another model. A setup that installed an older engine adds 0.45.0 beside it
 (about 2 GB) the next time it installs anything; the older engine's folder stays. Every graph
@@ -1055,6 +1207,32 @@ validation (the NVIDIA build, unpacked by the setup and started on the processor
 2026-11-12. Not yet rendered with a real model here. The weights are under
 MiniMax's community licence, which asks for MiniMax's written permission above US$1M annual
 revenue or for hosted services.
+
+**SenseNova U1.6** (from SenseNova) generates and edits with one checkpoint that holds the
+model, its text encoder and its decoder. It follows ComfyUI's SenseNova U1.6 templates (Text to
+Image, Image Edit) in their Turbo mode:
+
+- **Files** (`Comfy-Org/SenseNova-U1`): the checkpoint `sensenova_u1.6_8b_mot_int8_convrot`
+  (17.6 GB; `_bf16`, 35.1 GB, is the same model) and the 8-step LoRA
+  `sensenova_u1.6_8b_mot_8step_lora_bf16` (0.8 GB). Scan Server finds either checkpoint, and
+  sets the model up in Turbo mode only when the LoRA is on the server.
+- **Turbo and Quality.** With the LoRA (its settings' **Speed LoRA**): 8 steps, CFG 1. Clear it
+  for the templates' Quality mode, 50 steps at CFG 4.
+- **Four megapixels**, as the templates render; edges are multiples of 32, at most 4096.
+- **An edit** attaches the picture and the references, in order, to both prompts
+  (*HiDream-O1 Reference Images*), and *SenseNova Conditioning* encodes them with the prompt.
+  It takes four references, five pictures in all (ComfyUI's guide: up to five reference images).
+  The instruction is sent as typed.
+- Not run: the templates' prompt writer (Qwen 3.5 9B, a different file for text to image and for
+  edits), use the panel's Enhance instead; and their self-correction passes (the model reviews
+  and redraws its picture up to five times). A LayerShop render is the templates' with both
+  switched off, so it can differ from what the templates make with their defaults.
+
+SenseNova U1.6 came to ComfyUI with its 0.46.0 release (2026-11-18): an older server rejects
+its conditioning node, and the error says to update. The Local AI setup pins 0.46.0 for it
+(2026-12-01) and offers it unticked (only Everything has it): 18.4 GB, none shared with another
+model. Code and weights are Apache 2.0. Not yet rendered through LayerShop; masked edits
+(a selection) are untested with it.
 
 It loads the int8 Qwen 3 VL 4B (`qwen3vl_4b_int8_convrot`, FLUX.3 Klein's), not the template's
 bf16 one: the deer and the hat edits came out the same at the same speed (52 s, 50 s), and the
@@ -1101,9 +1279,10 @@ Each provider has one key, on the **API Keys** page (`XAI_API_KEY`, `META_API_KE
 These were added from the providers' documentation on 2026-10-13 and then run against the live
 APIs from the app (text to image, one model each). They are among the recommended models.
 
-**Add Model** offers all of these. GPT Image 2.6 is offered but not among the recommended models a
-new installation lists (it came after the comparison). GPT Image 2 stays on offer beside 2.5 for those who prefer the
-look of its pictures. Nano Banana 2.1 (released 2026-10-06) is offered but not among the
+**Add Model** offers all of these. Since 2026-11-26 a new installation lists GPT Image 2.6
+Sunburst and Flare among the recommended models in place of 2.5 (2.6 also makes animated GIFs);
+**Restore Defaults** adds them to an existing list. GPT Image 2.5 and 2 stay on offer for those who
+prefer the look of their pictures. Nano Banana 2.1 (released 2026-10-06) is offered but not among the
 recommended models: it has not been through the comparison, and Google documents it for the
 Interactions API only. PhotoCraft calls every Gemini model through `generateContent`, which
 Google says stays supported; if 2.1 answers that it is not available there, the error says so
@@ -1125,7 +1304,7 @@ sizes and no figures for GPT Image 2.5 (only an interactive calculator), so thos
 The **Model ID** is editable, so a newer model of the same API works without an update.
 
 **API keys** are stored in `ai-keys.json` in the settings directory, apart from
-`preferences.json`: preferences can be read by agents (`prefs.get`), keys cannot (`ai.keys`
+the preferences (`config.toml`): preferences can be read by agents (`prefs.get`), keys cannot (`ai.keys`
 reports only whether one is set). Without a stored key the provider's environment variable is used
 (`OPENAI_API_KEY`, `GEMINI_API_KEY`, `XAI_API_KEY`, `META_API_KEY`, `BFL_API_KEY`, and for
 prompt enhancement `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`). A key is sent only to its provider. The file is plain text;
@@ -1338,6 +1517,10 @@ as `ai.generate` names its params, so they can be passed straight back to it. In
   `crates/engine/src/ai_bg_cmds.rs` (`ai.removeBackground`, `ai.removeBackgroundModels`,
   `ai.removeBackgroundInstall`), `crates/ui-egui/src/ai_gen_ui/remove_bg.rs` (the tab, the canvas
   dots and the Preferences page).
+- Upscaling: `crates/aigen/src/upscale.rs` (the models and workflows),
+  `crates/engine-core/src/ai_upscale_cmds.rs` (`ai.upscale`, `ai.upscaleModels`,
+  `ai.upscaleInstall`; tiling, and the two results), `crates/ui-egui/src/ai_gen_ui/upscale.rs`
+  (the tab, Image › AI Upscale and the Preferences page).
 - Style presets: `crates/aigen/src/style.rs` (the presets and their sentences),
   `crates/ui-egui/src/ai_gen_ui/styles.rs` (the Style button and picker), thumbnails in
   `assets/ai-styles` (512 px JPEGs). `GEMINI_API_KEY=… cargo run -p photocraft-aigen --example

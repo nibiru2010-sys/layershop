@@ -550,4 +550,24 @@ mod tests {
         assert!(free_space(run.dir.path()).is_some_and(|free| free > 0));
         assert!(free_space(&run.dir.path().join("not").join("yet").join("there")).is_some());
     }
+
+    /// The models' node packs from GitHub at their pinned commits, through the real downloader and
+    /// policy: every file arrives at its pinned size and checksum. Needs the network (about 150 KB):
+    /// `cargo test -p photocraft-aisetup --lib node_pack -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs the network"]
+    fn the_node_pack_downloads_at_its_pinned_checksums() {
+        let packs: Vec<_> = photocraft_aigen::upscale::MODELS.iter().filter_map(|m| m.nodes).collect();
+        let fetch = crate::fetch::UreqFetch::default();
+        let ctx = Ctx { fetch: &fetch, cancelled: &|| false, sleep: &|_| {}, free_space: &free_space };
+        for pack in packs {
+            let dir = tempfile::tempdir().unwrap();
+            for file in pack.files.iter().filter(|f| f.size > 0) {
+                let url = pack.url(file);
+                let dest = dir.path().join(file.path);
+                download(&ctx, &Spec { url: &url, size: file.size, sha256: file.sha256, token: None }, &dest, &|_| {}).unwrap_or_else(|e| panic!("{} {}: {e}", pack.name, file.path));
+                assert_eq!(std::fs::metadata(&dest).unwrap().len(), file.size, "{} {}", pack.name, file.path);
+            }
+        }
+    }
 }

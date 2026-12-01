@@ -70,6 +70,16 @@ impl AuthorizedWorkspace {
         Ok(Self { read: self.read.clone(), write: Some(open_root(path, "write", &self.read)?) })
     }
 
+    /// The read roots as configured at launch, in the order files are looked up.
+    pub fn read_folders(&self) -> Vec<PathBuf> {
+        self.read.iter().map(|root| root.configured_path.clone()).collect()
+    }
+
+    /// The write root as configured at launch, if any.
+    pub fn write_folder(&self) -> Option<PathBuf> {
+        self.write.as_ref().map(|root| root.configured_path.clone())
+    }
+
     /// Read the first matching regular file, trying roots in their configured order.
     /// Only an open that reports NotFound tries the next root. Once opened, errors
     /// (including a non-regular file or a failed bounded read) never select another file.
@@ -91,6 +101,18 @@ impl AuthorizedWorkspace {
         let bytes = read_to_observed_length(&mut file, metadata.len())?;
         let save_path = self.write.as_ref().filter(|write| Arc::ptr_eq(&root.dir, &write.dir)).map(|_| path.to_owned());
         Ok((bytes, save_path))
+    }
+
+    /// Where the file or `.pcraft` folder that `path` names is on disk: below the first read
+    /// root that holds it (the root `read` and `open_pcraft` pick), as that root was configured
+    /// at launch. Open Recent lists this, since the person reopens the file outside automation,
+    /// where a root-relative request path names nothing. It grants no access.
+    pub fn location(&self, path: &str) -> Option<PathBuf> {
+        self.read.iter().find_map(|root| {
+            let relative = scoped_path(path, root).ok()??;
+            root.dir.metadata(&relative).ok()?;
+            Some(root.configured_path.join(relative))
+        })
     }
 
     fn open_read(&self, path: &str) -> Result<(cap_std::fs::File, &RootCapability), AutomationError> {
@@ -164,6 +186,14 @@ impl AuthorizedWorkspace {
     /// a non-existent final target is supported without ambient path access.
     pub fn write(&self, path: &str, bytes: &[u8]) -> Result<(), AutomationError> {
         self.write_stream(path, &mut |w| w.write_all(bytes))
+    }
+
+    /// Name a capability-scoped destination for a later interactive Save. Automation must
+    /// still write through the held directory capability.
+    pub fn desktop_save_path(&self, path: &str) -> Result<String, AutomationError> {
+        let root = self.write.as_ref().ok_or_else(|| AutomationError::BadRequest(format!("{DENIED}: write authority is absent")))?;
+        let relative = request_path(path, Some(root))?;
+        root.path.join(relative).into_os_string().into_string().map_err(|_| path_error(path, "desktop save path is not UTF-8"))
     }
 
     /// [`Self::write`] with the file's bytes produced by `write` straight into the temporary
@@ -266,7 +296,7 @@ fn holds_image(dir: &Dir, relative: &Path) -> bool {
     let Ok(mut file) = dir.open(relative) else { return false };
     let Ok(n) = file.read(&mut head) else { return false };
     let head = &head[..n];
-    head.starts_with(b"8BPS") || photocraft_codecs::detect(head).is_some_and(|format| format.caps().write)
+    photocraft_io::is_psd(head) || photocraft_codecs::detect(head).is_some_and(|format| format.caps().write)
 }
 
 fn read_to_observed_length(reader: &mut impl Read, observed_length: u64) -> Result<Vec<u8>, AutomationError> {
@@ -705,7 +735,9 @@ fn installs_local_ai(id: &str, params: &Value) -> bool {
         // Downloads a text model of several gigabytes into the engine's models folder.
         | "ai.enhanceInstall"
         // Downloads a background-removal model into the engine's models folder.
-        | "ai.removeBackgroundInstall" => true,
+        | "ai.removeBackgroundInstall"
+        // Downloads an upscaling model (SUPIR with SDXL: 9.6 GB) into the engine's models folder.
+        | "ai.upscaleInstall" => true,
         "ai.setup.plan" => ["engineDir", "modelsDir", "serverFiles", "extraModelsDirs"].iter().any(|key| params.get(key).is_some()),
         "ai.setup.manifest" => params.get("extraModelsDirs").is_some(),
         "ai.setup.modelFolders" => params.get("folders").is_some(),

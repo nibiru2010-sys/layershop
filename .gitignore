@@ -12,5 +12,10 @@ target/
 *.log
 __pycache__/
 
+# Checked out inside the workspace by the shared nightly workflows (craft-common-actions).
+/.nightly-tools
+/.nightly-input
+/craft-i18n
+
 # Machine-specific layout for the tools/ scripts; create from tools/local-layout.example.ps1
 /tools/local-layout.ps1

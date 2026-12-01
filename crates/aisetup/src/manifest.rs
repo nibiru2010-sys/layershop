@@ -18,7 +18,8 @@ use crate::{Error, Result};
 /// The manifest format this build reads.
 pub const VERSION: u32 = 1;
 /// The folders of a ComfyUI `models` directory a file may go to.
-pub const FOLDERS: [&str; 7] = ["diffusion_models", "text_encoders", "vae", "checkpoints", "loras", "controlnet", "background_removal"];
+pub const FOLDERS: [&str; 10] =
+    ["diffusion_models", "text_encoders", "vae", "checkpoints", "loras", "controlnet", "background_removal", "upscale_models", "model_patches", "latent_upscale_models"];
 /// ComfyUI's older names for two of [`FOLDERS`], which it still reads as those (models folders
 /// made for older versions keep their diffusion models in `unet`).
 pub const LEGACY_FOLDERS: [(&str, &str); 2] = [("diffusion_models", "unet"), ("text_encoders", "clip")];
@@ -352,19 +353,34 @@ mod tests {
     #[test]
     fn the_bundled_manifest_is_valid_and_pins_one_comfyui() {
         let m = bundled();
-        assert_eq!(m.comfy.version, "0.45.0");
+        assert_eq!(m.comfy.version, "0.46.0");
         assert_eq!(m.comfy.assets.keys().map(String::as_str).collect::<Vec<_>>(), ["amd", "intel", "nvidia", "nvidia_cu126"]);
-        assert!(m.comfy.assets.values().all(|a| a.url.contains("/v0.45.0/")));
+        assert!(m.comfy.assets.values().all(|a| a.url.contains("/v0.46.0/")));
         assert!(m.asset("nvidia").is_ok() && m.asset("voodoo").is_err());
         // Measured from each archive's header (`--example archive_contents`).
         assert!(m.comfy.assets.values().all(|a| a.unpacked_bytes > a.size && (100..=200).contains(&a.longest_path)));
-        // Every file is used by a model, by prompt enhancement on this computer or by background
-        // removal: nothing is listed that nobody would download.
+        // Every file is used by a model, by prompt enhancement on this computer, by background
+        // removal or by upscaling: nothing is listed that nobody would download.
         let enhancers: Vec<String> = photocraft_aigen::enhance::local::MODELS.iter().map(|x| x.manifest_key()).collect();
         let removers: Vec<String> = photocraft_aigen::bg_removal::models().iter().map(|x| x.manifest_key()).collect();
-        let used: BTreeSet<&str> =
-            m.models.iter().flat_map(|x| x.files.iter().map(String::as_str)).chain(enhancers.iter().map(String::as_str)).chain(removers.iter().map(String::as_str)).collect();
+        let upscalers: Vec<String> =
+            photocraft_aigen::upscale::MODELS.iter().flat_map(|x| std::iter::once(x.manifest_key()).chain(x.shared.iter().map(|s| s.manifest_key()))).collect();
+        let used: BTreeSet<&str> = m
+            .models
+            .iter()
+            .flat_map(|x| x.files.iter().map(String::as_str))
+            .chain(enhancers.iter().map(String::as_str))
+            .chain(removers.iter().map(String::as_str))
+            .chain(upscalers.iter().map(String::as_str))
+            .collect();
         assert_eq!(used.len(), m.files.len());
+        // Each upscaling model is pinned at the size the app knows it by.
+        for x in &photocraft_aigen::upscale::MODELS {
+            assert_eq!(m.files.get(&x.manifest_key()).map(|f| f.size), Some(x.size), "{}", x.id);
+            for shared in x.shared {
+                assert_eq!(m.files.get(&shared.manifest_key()).map(|f| f.size), Some(shared.size), "{} of {}", shared.file, x.id);
+            }
+        }
         // Each background-removal model is pinned at the size the app knows it by.
         for x in photocraft_aigen::bg_removal::models() {
             assert_eq!(m.files.get(&x.manifest_key()).map(|f| f.size), Some(x.size), "{}", x.id);
@@ -389,8 +405,9 @@ mod tests {
         // FLUX.3 Klein (2026-10-16) is 7.4 GB less than the FLUX.2 Klein 9B it replaced; MOSS
         // Image (2026-10-20) shares no file with the others.
         // FIBO 2 (2026-10-30) shares FLUX.3 Klein's text encoder and FLUX.2's VAE. MiniMax H3
-        // Image (2026-11-12) shares nothing: its 32B text encoder alone is 27.1 GB.
-        assert_eq!(gb(m.preset("everything")), 239.8);
+        // Image (2026-11-12) shares nothing: its 32B text encoder alone is 27.1 GB. Nor does
+        // SenseNova U1.6 (2026-12-01), one checkpoint and its LoRA.
+        assert_eq!(gb(m.preset("everything")), 258.3);
         assert_eq!(m.preset("everything").len(), m.models.len());
         assert!(m.preset("nope").is_empty());
         for (id, alone) in [
@@ -399,11 +416,12 @@ mod tests {
             ("flux-3-klein", 11.0),
             ("moss-image", 13.0),
             ("krea-2-turbo", 19.0),
-            ("ming-image-0-1-design", 25.9),
+            ("ming-image-0-2-design", 25.9),
             ("ernie-image-turbo", 24.1),
             ("hidream-o1", 46.1),
             ("fibo-2-dev", 13.6),
             ("minimax-h3-image", 49.3),
+            ("sensenova-u1-6", 18.4),
         ] {
             assert_eq!(gb(&ids(&[id])), alone, "{id}");
         }
@@ -443,6 +461,7 @@ mod tests {
                 &default.clip4,
                 &default.vae,
                 &default.controlnet,
+                &default.lora,
                 &default.enhancer,
                 &default.refiner,
                 &default.refiner_clip,
@@ -458,7 +477,7 @@ mod tests {
             let sampling = |x: &Model| (x.steps, x.cfg, x.sampler.clone(), x.scheduler.clone(), x.shift, x.guidance, x.megapixels, x.alpha);
             assert_eq!(sampling(same), sampling(default), "{}", entry.id);
             let files =
-                |x: &Model| [x.unet.clone(), x.unet2.clone(), x.checkpoint.clone(), x.clip.clone(), x.vae.clone(), x.enhancer.clone(), x.refiner.clone()];
+                |x: &Model| [x.unet.clone(), x.unet2.clone(), x.checkpoint.clone(), x.clip.clone(), x.vae.clone(), x.enhancer.clone(), x.refiner.clone(), x.lora.clone()];
             assert_eq!(files(same), files(default), "{}", entry.id);
             assert!(detect::problem(same).is_none());
             // Gated means a gated file, and the page to accept the licence on.
@@ -541,18 +560,22 @@ mod tests {
         let m = bundled();
         assert!(m.models.iter().all(|x| !x.min_comfy.is_empty() && photocraft_aigen::launch::at_least(&m.comfy.version, &x.min_comfy)));
         let names = |version: &str| m.too_new_for(version).into_iter().map(|x| x.id.as_str()).collect::<Vec<_>>();
-        // MiniMax H3 Image came with 0.45.0, FIBO 2 with 0.43.0, MOSS Image with 0.42.0, FLUX.3
-        // Klein with 0.41.0.
-        assert_eq!(names("0.45.0"), Vec::<&str>::new());
-        assert_eq!(names("0.44.0"), ["minimax-h3-image"]);
-        assert_eq!(names("0.42.5"), ["fibo-2-dev", "minimax-h3-image"]);
-        assert_eq!(names("0.41.0"), ["moss-image", "fibo-2-dev", "minimax-h3-image"]);
-        assert_eq!(names("0.40.0"), ["flux-3-klein", "moss-image", "fibo-2-dev", "minimax-h3-image"]);
-        assert_eq!(names("0.36"), ["qwen-image-2-1", "flux-3-klein", "moss-image", "fibo-2-dev", "minimax-h3-image", "ming-image-0-1-design"]);
+        // SenseNova U1.6 came with 0.46.0, MiniMax H3 Image with 0.45.0, FIBO 2 with 0.43.0, MOSS
+        // Image with 0.42.0, FLUX.3 Klein with 0.41.0.
+        assert_eq!(names("0.46.0"), Vec::<&str>::new());
+        assert_eq!(names("0.45.0"), ["sensenova-u1-6"]);
+        assert_eq!(names("0.44.0"), ["minimax-h3-image", "sensenova-u1-6"]);
+        assert_eq!(names("0.42.5"), ["fibo-2-dev", "minimax-h3-image", "sensenova-u1-6"]);
+        assert_eq!(names("0.41.0"), ["moss-image", "fibo-2-dev", "minimax-h3-image", "sensenova-u1-6"]);
+        assert_eq!(names("0.40.0"), ["flux-3-klein", "moss-image", "fibo-2-dev", "minimax-h3-image", "sensenova-u1-6"]);
+        assert_eq!(
+            names("0.36"),
+            ["qwen-image-2-1", "flux-3-klein", "moss-image", "fibo-2-dev", "minimax-h3-image", "sensenova-u1-6", "ming-image-0-2-design"]
+        );
         assert_eq!(names("0.1.0").len(), m.models.len());
         // A version that was not read claims nothing.
         assert!(m.too_new_for("").is_empty() && m.too_new_for("unknown").is_empty());
-        assert!(m.older_than_pinned("0.43.0") && !m.older_than_pinned("0.45.0") && !m.older_than_pinned("0.46.0") && !m.older_than_pinned(""));
+        assert!(m.older_than_pinned("0.45.0") && !m.older_than_pinned("0.46.0") && !m.older_than_pinned("0.47.0") && !m.older_than_pinned(""));
     }
 
     /// A card with little memory starts on Light, MOSS Image, listed first; a larger card, or one

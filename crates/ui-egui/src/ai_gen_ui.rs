@@ -27,8 +27,11 @@ use serde_json::{Map, Value, json};
 
 use crate::PhotocraftApp;
 use crate::theme::Tokens;
-use crate::widgets;
+use crate::ai_widgets as widgets;
+use craft::ui::contract::Props as _;
 
+/// The panel's id in the panel registry and the workspace.
+pub const ID: &str = "aiGen";
 /// Window › AI Gen.
 pub const PANEL: &str = "window.panel.aiGen";
 /// Put the prompt a generated layer was made with into the prompt box: `{"layer": id?}` (the
@@ -36,8 +39,6 @@ pub const PANEL: &str = "window.panel.aiGen";
 pub const LOAD_PROMPT: &str = "window.panel.aiGen.loadPrompt";
 /// How many images Generate makes: `{"count": 1..10}`, the batch menu beside it.
 pub const BATCH_MENU: &str = "window.panel.aiGen.batch";
-/// The tab's position in the Properties dock group (Properties | Adjustments | AI Gen).
-pub const TAB: usize = 2;
 /// The engine command the panel runs.
 const GENERATE: &str = "ai.generate";
 
@@ -84,16 +85,19 @@ pub enum EditTask {
     Restyle,
     /// The layer's background is taken away ([`remove_bg`]): no prompt, no image model.
     RemoveBg,
+    /// The layer or the whole image is made larger by a model ([`upscale`]): no prompt.
+    Upscale,
 }
 
 impl EditTask {
-    pub const ALL: [EditTask; 3] = [EditTask::Change, EditTask::Restyle, EditTask::RemoveBg];
+    pub const ALL: [EditTask; 4] = [EditTask::Change, EditTask::Restyle, EditTask::RemoveBg, EditTask::Upscale];
 
     pub fn label(self) -> &'static str {
         match self {
             EditTask::Change => "Change",
             EditTask::Restyle => "Restyle",
             EditTask::RemoveBg => "Remove BG",
+            EditTask::Upscale => "Upscale",
         }
     }
 
@@ -106,6 +110,7 @@ impl EditTask {
                 "Redraw the picture following the prompt, keeping its composition: a layer of this document, or another open document. Strength is how far it may depart"
             }
             EditTask::RemoveBg => "Take the layer's background away on this computer: the main subject, what is selected, or what you describe or click",
+            EditTask::Upscale => "Make the layer or the whole image 2, 3 or 4 times larger on this computer, with detail a model adds",
         }
     }
 }
@@ -154,12 +159,14 @@ pub struct AiGenUi {
     pub task: EditTask,
     /// Edit › Remove BG: what to keep, and where the result goes.
     pub remove_bg: remove_bg::RemoveBgUi,
+    /// Edit › Upscale: what grows, how much, and with which model.
+    pub upscale: upscale::UpscaleUi,
     /// Create: the prompt alone, or the scene laid out in regions (a model that takes them).
     pub create_task: CreateTask,
     /// Create › Regions: the region selected in the list and on the canvas.
     pub region: Option<u32>,
     #[serde(skip)]
-    regions: regions::RegionsUi,
+    pub(crate) regions: regions::RegionsUi,
     /// Change: how a model that both edits and inpaints is asked.
     pub method: Method,
     /// The model chosen for Create and for Restyle, which list the models that generate (empty:
@@ -238,6 +245,12 @@ pub struct AiGenUi {
     /// The style picker's tab: 0 All, then the groups in order.
     #[serde(skip)]
     style_tab: usize,
+    /// Whether the style picker is open.
+    #[serde(skip)]
+    style_open: bool,
+    /// Where the user moved or resized the style picker to, this session; `None` hangs it from the Style button.
+    #[serde(skip)]
+    style_rect: Option<egui::Rect>,
     /// How many images Generate makes, 1 to [`photocraft_engine::ai_cmds::MAX_BATCH`].
     pub batch: u32,
     /// Animate (GIF): make an animated GIF, on the timeline, with a model that can
@@ -257,6 +270,7 @@ impl Default for AiGenUi {
             mode: Mode::default(),
             task: EditTask::default(),
             remove_bg: remove_bg::RemoveBgUi::default(),
+            upscale: upscale::UpscaleUi::default(),
             create_task: CreateTask::default(),
             region: None,
             regions: regions::RegionsUi::default(),
@@ -290,6 +304,8 @@ impl Default for AiGenUi {
             style: String::new(),
             enhanced_style: String::new(),
             style_tab: 0,
+            style_open: false,
+            style_rect: None,
             batch: 1,
             animate: false,
             frames: 9,
@@ -370,7 +386,7 @@ fn technique(ui: &AiGenUi, model: Option<&Model>) -> GenerationMode {
     match (ui.mode, ui.task) {
         (Mode::Create, _) => GenerationMode::Txt2img,
         // Remove BG has no generation of its own: the panel never asks for one on that tab.
-        (Mode::Edit, EditTask::Restyle | EditTask::RemoveBg) => GenerationMode::Img2img,
+        (Mode::Edit, EditTask::Restyle | EditTask::RemoveBg | EditTask::Upscale) => GenerationMode::Img2img,
         (Mode::Edit, EditTask::Change) => {
             let fill = match model.map_or((true, false), |m| (m.can_edit(), m.can_inpaint())) {
                 (true, true) => ui.method == Method::Fill,
@@ -390,25 +406,15 @@ fn tr(s: &str) -> &str {
     crate::i18n::t(s)
 }
 
-/// Menu ids handled here (live menu items).
+/// Menu ids handled here (live menu items): the panel's own commands. Window › AI Gen itself
+/// ([`PANEL`]) is the panel registry's (`panels::registry`, the `aiGen` panel).
 pub fn handles(id: &str) -> bool {
-    id == PANEL
+    matches!(id, LOAD_PROMPT | BATCH_MENU) || id == enhance::ENHANCE_MENU || id == enhance::RESTORE_MENU || id == styles::STYLE_MENU || id == upscale::MENU
 }
 
-/// The theme docks the Properties group (Pro); the others float the panel over the canvas.
-fn docked(app: &PhotocraftApp) -> bool {
-    Tokens::for_kind(app.ui.theme).pro
-}
-
+/// Whether the panel shows: in front in its group, or open in a flyout.
 fn shown(app: &PhotocraftApp) -> bool {
-    if !docked(app) {
-        return app.ui.ai_gen.floating;
-    }
-    app.ui.panels.dock && app.ui.panels.properties && app.ui.dock_tabs.properties == TAB && !app.ui.dock.is_collapsed(crate::dock::Group::Properties)
-}
-
-pub fn checked(app: &PhotocraftApp, id: &str) -> Option<bool> {
-    (id == PANEL).then(|| shown(app))
+    crate::panel_docking::is_front(app, ID)
 }
 
 /// Window › AI Gen: show the panel (its dock group, expanded, on its tab), or hide the group when
@@ -419,6 +425,9 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
         let kind = technique(&app.ui.ai_gen, model.as_ref());
         let again = params.get("again").and_then(Value::as_bool).unwrap_or(false);
         return Some(enhance::start(app, kind, model.as_ref().map(|m| m.id.as_str()), again));
+    }
+    if id == upscale::MENU {
+        return Some(upscale::open_for_image(app));
     }
     if id == enhance::RESTORE_MENU {
         return Some(Ok(json!({"restored": enhance::restore(app)})));
@@ -442,52 +451,7 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
         };
         return Some(layer.map(|layer| json!({"loaded": load_prompt(app, layer)})));
     }
-    if id != PANEL {
-        return None;
-    }
-    let show = params.get("show").and_then(Value::as_bool).unwrap_or_else(|| !shown(app));
-    if !docked(app) {
-        app.ui.ai_gen.floating = show;
-        return Some(Ok(json!({"open": show})));
-    }
-    if show {
-        app.ui.panels.dock = true;
-        app.ui.panels.properties = true;
-        app.ui.dock_tabs.properties = TAB;
-        app.ui.dock.set_collapsed(crate::dock::Group::Properties, false);
-    } else if app.ui.dock_tabs.properties == TAB {
-        app.ui.panels.properties = false;
-    }
-    Some(Ok(json!({"open": show})))
-}
-
-/// The floating AI Gen panel of the themes that don't dock Properties.
-pub fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
-    if !app.ui.ai_gen.floating || docked(app) {
-        return;
-    }
-    let t = Tokens::get(ctx);
-    let canvas = app.last_canvas_rect;
-    let width = 300.0;
-    let mut close = false;
-    egui::Window::new(tr("AI Gen"))
-        .id(egui::Id::unique("ai-gen"))
-        .title_bar(false)
-        .resizable(false)
-        .movable(!app.session.prefs().workspace_locked)
-        .min_width(width)
-        .max_width(width)
-        .frame(crate::analysis_ui::float_frame(&t))
-        .default_pos(egui::pos2((canvas.right() - width - 16.0).max(canvas.left() + 8.0), canvas.top() + 60.0))
-        .show(ctx, |ui| {
-            ui.set_width(width);
-            ui.set_max_width(width);
-            close = crate::analysis_ui::title_row(ui, "AI Gen");
-            panel(app, ui, false);
-        });
-    if close {
-        app.ui.ai_gen.floating = false;
-    }
+    None
 }
 
 /// Is `model` offered for a change (`changing`: the models that edit or inpaint), or for Create
@@ -602,8 +566,8 @@ pub fn on_job_event(app: &mut PhotocraftApp, e: &photocraft_engine::jobs::JobEve
     }
     // A Connect or Scan the Preferences dialog follows: the dialog says how it ended, on the page
     // (where a server that isn't running is not an error when nobody asked to connect).
-    let followed = |d: &crate::state::Dialog| d.fields.get(JOB).and_then(|j| j.get("id")).and_then(Value::as_u64) == Some(e.id.0);
-    if app.ui.dialogs.iter().any(|d| crate::prefs_ui::is_preferences(&d.fields) && followed(d)) {
+    let followed = |f: &Map<String, Value>| f.get(JOB).and_then(|j| j.get("id")).and_then(Value::as_u64) == Some(e.id.0);
+    if crate::prefs_ui::generative_ai_fields(app).is_some_and(|f| followed(&f.lock().unwrap_or_else(std::sync::PoisonError::into_inner))) {
         return true;
     }
     if app.ui.ai_gen.server_job != Some(e.id.0) {
@@ -677,17 +641,21 @@ fn mode_tabs(ui: &mut egui::Ui, mode: &mut Mode, enabled: bool) {
 /// part of the tab above it and not as a second set of tabs.
 fn task_row(ui: &mut egui::Ui, task: &mut EditTask, enabled: bool) {
     let t = Tokens::get(ui.ctx());
-    ui.horizontal(|ui| {
+    let galleys: Vec<_> = EditTask::ALL.iter().map(|k| ui.painter().layout_no_wrap(tr(k.label()).to_owned(), crate::theme::medium(11.5), t.text)).collect();
+    // The names' padding narrows to fit a narrow dock; past that the row wraps.
+    let text: f32 = galleys.iter().map(|g| g.size().x).sum();
+    let gaps = 4.0 * (galleys.len().saturating_sub(1)) as f32;
+    let pad = ((ui.available_width() - text - gaps) / galleys.len().max(1) as f32).clamp(6.0, 16.0);
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        for k in EditTask::ALL {
+        for (k, galley) in EditTask::ALL.into_iter().zip(galleys) {
             let on = *task == k;
-            let galley = ui.painter().layout_no_wrap(tr(k.label()).to_owned(), crate::theme::medium(11.5), t.text);
-            let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 16.0, 24.0), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+            let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + pad, 24.0), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
             let color = if on || (enabled && resp.hovered()) { t.text } else { t.text_dim };
             ui.painter().galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, color);
             if on {
-                let y = rect.bottom() - 1.0;
-                ui.painter().line_segment([egui::pos2(rect.left() + 6.0, y), egui::pos2(rect.right() - 6.0, y)], egui::Stroke::new(2.0, t.accent));
+                let (y, inset) = (rect.bottom() - 1.0, (pad / 2.0 - 2.0).max(1.0));
+                ui.painter().line_segment([egui::pos2(rect.left() + inset, y), egui::pos2(rect.right() - inset, y)], egui::Stroke::new(2.0, t.accent));
             }
             if resp.on_hover_text(tr(k.tip())).clicked() {
                 *task = k;
@@ -743,39 +711,44 @@ fn create_row(ui: &mut egui::Ui, task: &mut CreateTask, enabled: bool, model: Op
 
 /// The running generation, if any.
 fn running(app: &PhotocraftApp) -> Option<JobInfo> {
-    app.session.jobs().into_iter().find(|j| j.command == GENERATE || j.command == remove_bg::CMD)
+    app.session.jobs().into_iter().find(|j| j.command == GENERATE || j.command == remove_bg::CMD || j.command == upscale::CMD)
 }
 
 /// Open Preferences on Generative AI › Manage Models with `model` selected for editing.
-pub fn open_settings(app: &mut PhotocraftApp, model: &str) -> u64 {
+pub fn open_settings(app: &mut PhotocraftApp, model: &str) {
     let models = &app.session.prefs().integrations.ai.models;
     let index = models.iter().position(|m| m.id == model).unwrap_or(0);
-    let id = crate::prefs_ui::open_preferences(app, photocraft_engine::prefs::GENERATIVE_AI.0);
-    if let Some(d) = app.ui.dialog_mut(id) {
-        d.fields.insert(SELECTED.into(), json!(index));
-        d.fields.insert(PAGE.into(), json!("models"));
-        d.fields.insert(FILTER.into(), json!(Filter::All.key()));
+    open_generative_ai(app, |f| {
+        f.insert(SELECTED.into(), json!(index));
+        f.insert(PAGE.into(), json!("models"));
+        f.insert(FILTER.into(), json!(Filter::All.key()));
+    });
+}
+
+/// Open Preferences on Generative AI, and `set` the page's own fields (the tab, the selection).
+pub(crate) fn open_generative_ai(app: &mut PhotocraftApp, set: impl FnOnce(&mut Map<String, Value>)) {
+    crate::prefs_ui::open_preferences(app, photocraft_engine::prefs::GENERATIVE_AI.0);
+    if let Some(fields) = crate::prefs_ui::generative_ai_fields(app) {
+        let mut fields = fields.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Which keys are saved, as of now (never the keys).
+        prefs_opened(app, &mut fields);
+        set(&mut fields);
     }
-    id
 }
 
 /// Open Preferences on Generative AI › API Keys: where the Local AI wizard's "Cloud models
 /// only" leads.
-pub fn open_api_keys(app: &mut PhotocraftApp) -> u64 {
-    let id = crate::prefs_ui::open_preferences(app, photocraft_engine::prefs::GENERATIVE_AI.0);
-    if let Some(d) = app.ui.dialog_mut(id) {
-        d.fields.insert(PAGE.into(), json!("keys"));
-    }
-    id
+pub fn open_api_keys(app: &mut PhotocraftApp) {
+    open_generative_ai(app, |f| {
+        f.insert(PAGE.into(), json!("keys"));
+    });
 }
 
 /// Open Preferences on Generative AI › Prompt Enhancement.
-pub fn open_prompt_enhancement(app: &mut PhotocraftApp) -> u64 {
-    let id = crate::prefs_ui::open_preferences(app, photocraft_engine::prefs::GENERATIVE_AI.0);
-    if let Some(d) = app.ui.dialog_mut(id) {
-        d.fields.insert(PAGE.into(), json!("enhance"));
-    }
-    id
+pub fn open_prompt_enhancement(app: &mut PhotocraftApp) {
+    open_generative_ai(app, |f| {
+        f.insert(PAGE.into(), json!("enhance"));
+    });
 }
 
 /// The line under Generate that leads to the Local AI wizard: the setup's progress while one
@@ -983,8 +956,8 @@ pub fn finished(app: &mut PhotocraftApp, result: &Value) {
     app.ui.ai_gen.last_seed = result.get("seed").and_then(Value::as_u64).map(|s| s & SEED_MASK);
     // An animation is on the timeline: show it there, from its first frame.
     if result.get("frames").and_then(Value::as_u64).is_some_and(|n| n > 0) {
-        app.ui.timeline.open = true;
-        app.ui.timeline.playing = false;
+        let _ = crate::panel_docking::show_panel(app, "timeline", Some(true));
+        crate::timeline_ui::stop(app);
         if let Err(e) = app.run("timeline.setFrame", json!({"frame": 0})) {
             crate::notices::error(app, format!("{}: {e}", tr("Timeline")));
         }
@@ -1119,7 +1092,7 @@ fn load_button(ui: &mut egui::Ui, label: &str, words: bool) -> egui::Response {
     ui.painter().rect_stroke(rect, t.radius_sm, egui::Stroke::new(1.0, t.field_border), egui::StrokeKind::Inside);
     let color = if on { t.text } else { t.text_faint };
     let icon = if shown.is_some() { egui::Rect::from_min_size(rect.left_center() + vec2(8.0, -8.0), vec2(16.0, 16.0)) } else { egui::Rect::from_center_size(rect.center(), vec2(16.0, 16.0)) };
-    crate::icons::paint(ui, icon, "import", 14.0, color);
+    crate::ai_widgets::paint_icon(ui, icon, "import", 14.0, color);
     if let Some(label) = shown {
         ui.painter().text(icon.right_center() + vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(12.0), color);
     }
@@ -1244,7 +1217,7 @@ fn mask_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, busy: bool) {
             ];
             for (tool, icon, tip, paints) in tools {
                 let on = app.ui.tool == tool && painting == paints;
-                if !crate::icons::button(ui, icon, 24.0, on, tr(tip)).clicked() {
+                if !crate::ai_widgets::icon_button(ui, icon, 24.0, on, tr(tip)).clicked() {
                     continue;
                 }
                 // The brush works on the mask (Quick Mask, its tint over what is selected); the
@@ -1263,14 +1236,14 @@ fn mask_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, busy: bool) {
             ui.add_enabled_ui(painting, |ui| {
                 let size = app.session.tools.brush.size;
                 let mut next = None;
-                if roomy && crate::icons::button(ui, "minus", 22.0, false, tr("Smaller brush")).clicked() {
+                if roomy && crate::ai_widgets::icon_button(ui, "minus", 22.0, false, tr("Smaller brush")).clicked() {
                     next = Some(size / 1.25);
                 }
                 let mut v = size;
                 if widgets::value_field(ui, &mut v, 1.0..=2000.0, "px", 58.0).on_hover_text(tr("Brush size")).changed() {
                     next = Some(v);
                 }
-                if roomy && crate::icons::button(ui, "plus", 22.0, false, tr("Larger brush")).clicked() {
+                if roomy && crate::ai_widgets::icon_button(ui, "plus", 22.0, false, tr("Larger brush")).clicked() {
                     next = Some(size * 1.25);
                 }
                 if let Some(n) = next.filter(|n| n.is_finite()) {
@@ -1279,7 +1252,7 @@ fn mask_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, busy: bool) {
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let marked = photocraft_engine::ai_cmds::inpaint_marked(&app.session);
-                let clear = ui.add_enabled_ui(marked, |ui| crate::icons::button(ui, "trash", 24.0, false, tr("Clear the mask"))).inner;
+                let clear = ui.add_enabled_ui(marked, |ui| crate::ai_widgets::icon_button(ui, "trash", 24.0, false, tr("Clear the mask"))).inner;
                 if clear.clicked() {
                     mask_run(app, "ai.mask", json!({"clear": true}));
                 }
@@ -1365,7 +1338,7 @@ fn fit_timeline(app: &mut PhotocraftApp, frames: usize, fps: f32) -> Result<Valu
 /// person picks (what Play shows, the Timeline panel's Export GIF… without opening it).
 #[cfg(not(target_arch = "wasm32"))]
 fn save_animation(app: &mut PhotocraftApp, frames: usize, fps: f32) {
-    app.ui.timeline.playing = false;
+    crate::timeline_ui::stop(app);
     if let Err(e) = fit_timeline(app, frames, fps).and_then(|_| crate::timeline_ui::save_gif(app)) {
         crate::notices::error(app, format!("{}: {e}", tr("Save GIF")));
     }
@@ -1373,14 +1346,13 @@ fn save_animation(app: &mut PhotocraftApp, frames: usize, fps: f32) {
 
 fn play_animation(app: &mut PhotocraftApp, ctx: &egui::Context, frames: usize, fps: f32, play: bool) {
     if !play {
-        app.ui.timeline.playing = false;
+        crate::timeline_ui::stop(app);
         return;
     }
     let ran = fit_timeline(app, frames, fps).and_then(|_| app.run("timeline.setFrame", json!({"frame": 0})));
     match ran {
         Ok(_) => {
-            app.ui.timeline.playing = true;
-            app.ui.timeline.last_time = ctx.input(|i| i.time);
+            crate::timeline_ui::play(app, ctx.input(|i| i.time));
         }
         Err(e) => crate::notices::error(app, format!("{}: {e}", tr("Play"))),
     }
@@ -1411,12 +1383,12 @@ fn animate_rows_ui(app: &mut PhotocraftApp, ui: &mut egui::Ui, enabled: bool) {
                     if let Some((frames, fps)) = selected {
                         // Right to left: Save GIF sits after Play.
                         #[cfg(not(target_arch = "wasm32"))]
-                        if crate::icons::button(ui, "download", 24.0, false, tr("Save the selected animation as a GIF…")).clicked() {
+                        if crate::ai_widgets::icon_button(ui, "download", 24.0, false, tr("Save the selected animation as a GIF…")).clicked() {
                             save_animation(app, frames, fps);
                         }
-                        let playing = app.ui.timeline.playing;
+                        let playing = app.ui.timeline.playing();
                         let (icon, tip) = if playing { ("square", tr("Stop")) } else { ("play", tr("Play the selected animation on the canvas")) };
-                        if crate::icons::button(ui, icon, 24.0, playing, tip).clicked() {
+                        if crate::ai_widgets::icon_button(ui, icon, 24.0, playing, tip).clicked() {
                             play_animation(app, ui.ctx(), frames, fps, !playing);
                         }
                         ui.add_space(4.0);
@@ -1462,7 +1434,7 @@ fn animate_rows_ui(app: &mut PhotocraftApp, ui: &mut egui::Ui, enabled: bool) {
             let t = Tokens::get(ui.ctx());
             ui.horizontal(|ui| {
                 let (icon, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
-                crate::icons::paint(ui, icon, "triangle-alert", 13.0, t.warning);
+                crate::ai_widgets::paint_icon(ui, icon, "triangle-alert", 13.0, t.warning);
                 ui.add(egui::Label::new(RichText::new(tr("No timeline, so nothing plays. Play makes one.")).color(t.text_dim).size(11.5)).truncate())
                     .on_hover_text(tr("Video layers need the document's timeline to play; deleting it (the Timeline panel's bin) stops them. Play, or the Timeline panel's Create Video Timeline, makes a new one that fits them"));
             });
@@ -1477,7 +1449,7 @@ fn advanced_heading(ui: &mut egui::Ui, open: &mut bool) {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), egui::Sense::click());
     let color = if resp.hovered() { t.text } else { t.text_dim };
     let chevron = egui::Rect::from_min_size(rect.min, vec2(14.0, rect.height()));
-    crate::icons::paint(ui, chevron, if *open { "chevron-down" } else { "chevron-right" }, 12.0, color);
+    crate::ai_widgets::paint_icon(ui, chevron, if *open { "chevron-down" } else { "chevron-right" }, 12.0, color);
     let galley = ui.painter().layout_no_wrap(tr("Advanced").to_owned(), crate::theme::medium(11.5), color);
     ui.painter().galley(egui::pos2(rect.left() + 18.0, rect.center().y - galley.size().y / 2.0), galley, color);
     if resp.on_hover_text(tr("The settings few generations need: the seed and, for a change, how the model is asked and how much it is shown")).clicked() {
@@ -1504,16 +1476,14 @@ fn seed_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, current: &Model, enabled
             let mut text = kept.map(|s| s.to_string()).unwrap_or_default();
             let hint = if current.seed >= 0 { current.seed.to_string() } else { tr("Random").to_string() };
             let width = (ui.available_width() - 30.0).max(60.0);
-            // As tall as the row's other fields, whatever the font: the rows have a set height.
-            let edit = egui::TextEdit::singleline(&mut text).hint_text(hint).desired_width(width);
-            let field = ui.add(edit.margin(egui::Margin::symmetric(4, 0)).min_size(vec2(0.0, 24.0)).align(egui::Align2::LEFT_CENTER));
-            if field.changed() {
+            let field = widgets::show_text(ui, "ai-gen-seed", width, widgets::plain("Seed", &mut text).placeholder(hint));
+            if field.changed {
                 app.ui.ai_gen.seed = typed_seed(&text, kept);
             }
-            field.on_hover_text(tr("The number the image starts from: the same seed, model, prompt and settings give the same image. Empty: the model's own setting, a new one each time unless it has a fixed seed"));
+            field.response.on_hover_text(tr("The number the image starts from: the same seed, model, prompt and settings give the same image. Empty: the model's own setting, a new one each time unless it has a fixed seed"));
             let last = app.ui.ai_gen.last_seed;
             let (icon, tip) = if kept.is_some() { ("lock", "A new seed each time") } else { ("lock-open", "Keep the last image's seed") };
-            let lock = ui.add_enabled_ui(kept.is_some() || last.is_some(), |ui| crate::icons::button(ui, icon, 24.0, kept.is_some(), tr(tip))).inner;
+            let lock = ui.add_enabled_ui(kept.is_some() || last.is_some(), |ui| crate::ai_widgets::icon_button(ui, icon, 24.0, kept.is_some(), tr(tip))).inner;
             if lock.clicked() {
                 app.ui.ai_gen.seed = if kept.is_some() { None } else { last };
             }
@@ -1593,11 +1563,14 @@ fn change_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, current: &Model, fill:
     ui.add_space(6.0);
 }
 
-/// The AI Gen panel body. With `fill` the prompt box takes the height the panel has left (the
-/// dock group: drag its edge and the prompt grows); without it the box has a fixed height.
-pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui, fill: bool) {
-    if !fill {
-        return panel_body(app, ui, None);
+/// The AI Gen panel, as the panel registry draws it: the prompt box takes the height the panel
+/// has left (drag its group's edge and the prompt grows).
+pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    // The dock may run the body once to measure it before the run that shows it: the panel's
+    // widgets are plain egui ones, which would act on a click in both runs (a toggle opening and
+    // closing again), so the measuring run takes no input.
+    if craft::ui::runtime::measure::active(ui.ctx()) {
+        ui.disable();
     }
     // The prompt box takes the height that is left. In a dock group too short even for a small
     // one (the tabs and a task's rows need more than the group's compact height) the panel
@@ -1647,7 +1620,7 @@ fn model_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, models: &[Model], chose
             "Load from layer: select a layer made with AI Gen"
         };
         load = ui.add_enabled_ui(!busy && source_layer.is_some(), |ui| load_button(ui, load_label, load_words)).inner.on_hover_text(tr(tip)).clicked();
-        settings = crate::icons::button(ui, "settings", 24.0, false, tr("Model settings…")).clicked();
+        settings = crate::ai_widgets::icon_button(ui, "settings", 24.0, false, tr("Model settings…")).clicked();
     });
     app.ui.ai_gen.chosen_mut().clone_from(chosen);
     if settings {
@@ -1704,6 +1677,11 @@ fn panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, room: Option<f32>) {
     if remove_bg::tab_open(app) {
         let left = room.map(|r| r - (ui.cursor().top() - top));
         remove_bg::body(app, ui, job.as_ref(), left);
+        return;
+    }
+    if upscale::tab_open(app) {
+        let left = room.map(|r| r - (ui.cursor().top() - top));
+        upscale::body(app, ui, job.as_ref(), left);
         return;
     }
     let models = enabled_models(app);
@@ -1833,7 +1811,7 @@ fn panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, room: Option<f32>) {
     if laying_out && current.layout() == Some(photocraft_aigen::LayoutFormat::Fibo) {
         ui.horizontal_top(|ui| {
             let (icon, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
-            crate::icons::paint(ui, icon, "triangle-alert", 13.0, t.warning);
+            crate::ai_widgets::paint_icon(ui, icon, "triangle-alert", 13.0, t.warning);
             let note = "Regions are experimental with FIBO 2: it places them roughly and may not follow the boxes exactly.";
             ui.add(egui::Label::new(RichText::new(tr(note)).color(t.text_dim).size(11.5)).wrap());
         });
@@ -1858,56 +1836,31 @@ fn panel_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, room: Option<f32>) {
             Some(left) => (left - if option_row { ROW + line_gap } else { 0.0 }).clamp(MIN_PROMPT_HEIGHT, 1200.0),
             None => PROMPT_HEIGHT,
         };
-        // A prompt longer than the box scrolls inside it instead of pushing Generate away.
-        // An instruction's references: `@Name` shows in the accent colour, and typing `@` offers
-        // the names.
+        // The box fills the room `height` leaves it from the start, so it doesn't jump as the prompt
+        // grows; a longer prompt scrolls inside it instead of pushing Generate away. Its text starts
+        // at the top (craft-libs' `layershop` patch: the framework centred a multi-line field's text).
+        // An instruction calls its references `@Name`: typing `@` offers the names.
+        let line = ui.text_style_height(&egui::TextStyle::Body).max(1.0);
+        // The field adds its padding to its lines: a little is kept for it, so the box never runs past `height`.
+        let most = ((height - 16.0) / line).floor().max(2.0) as usize;
         let names: Vec<String> = if edit { refs::kept(&app.session).into_iter().map(|r| r.name).filter(|n| !n.is_empty()).collect() } else { Vec::new() };
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        if edit {
-            refs::before_prompt(ui, &mut app.ui.ai_gen.prompt);
-        }
-        // A scroll area is never shorter than its least scrolled height (64 by default): held
-        // to the box's, a short panel gets the two-line box it was measured for.
-        let area = egui::ScrollArea::vertical().id_salt("ai-gen-prompt").max_height(height).min_scrolled_height(height);
-        let shown = area.auto_shrink([false, false]).show(ui, |ui| {
-            let font = egui::TextStyle::Body.resolve(ui.style());
-            let color = ui.visuals().override_text_color.unwrap_or_else(|| ui.visuals().widgets.inactive.text_color());
-            let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap: f32| {
-                ui.painter().layout_job(refs::prompt_job(text.as_str(), &names, font.clone(), color, t.accent, wrap))
-            };
-            let mut edit_box = egui::TextEdit::multiline(&mut app.ui.ai_gen.prompt)
-                .id(refs::prompt_id())
-                .hint_text(tr(match kind {
-                    GenerationMode::Inpaint => "Describe what to paint in the selection…",
-                    GenerationMode::Img2img => "Describe what the picture should become…",
-                    GenerationMode::ImgEdit if !names.is_empty() => "Say what to change, calling a reference by name: \u{201c}@Luna sits on the bench\u{201d}…",
-                    GenerationMode::ImgEdit => "Say what to change: \u{201c}make the jacket red leather\u{201d}…",
-                    GenerationMode::Txt2img if laying_out => "Describe the whole scene: the setting, the light, the style…",
-                    GenerationMode::Txt2img => "Describe what to generate…",
-                }))
-                .desired_width(width)
-                // Its height is `min_size`'s: four rows (the default) would scroll a short box.
-                .desired_rows(1)
-                .min_size(vec2(width, height))
-                .margin(egui::Margin::symmetric(4, 2));
-            if edit {
-                // While names are offered for an `@`, Tab takes the first instead of moving on.
-                let tab = refs::offering(ui.ctx());
-                edit_box = edit_box.layouter(&mut layouter).event_filter(egui::EventFilter {
-                    horizontal_arrows: true,
-                    vertical_arrows: true,
-                    tab,
-                    ..Default::default()
-                });
-            }
-            let output = edit_box.show(ui);
-            typed = output.response.changed();
-            submit = output.response.has_focus() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
-            if edit {
-                refs::after_prompt(ui, &output, &app.ui.ai_gen.prompt, &names);
-            }
+        let hint = tr(match kind {
+            GenerationMode::Inpaint => "Describe what to paint in the selection…",
+            GenerationMode::Img2img => "Describe what the picture should become…",
+            GenerationMode::ImgEdit if !names.is_empty() => "Say what to change, calling a reference by name: \u{201c}@Luna sits on the bench\u{201d}…",
+            GenerationMode::ImgEdit => "Say what to change: \u{201c}make the jacket red leather\u{201d}…",
+            GenerationMode::Txt2img if laying_out => "Describe the whole scene: the setting, the light, the style…",
+            GenerationMode::Txt2img => "Describe what to generate…",
         });
-        prompt_rect = shown.inner_rect;
+        // Ctrl+Enter generates; Enter starts a new line.
+        let mut field = widgets::plain("Prompt", &mut app.ui.ai_gen.prompt).placeholder(hint).lines(most).max_lines(most).submits();
+        if !names.is_empty() {
+            field = field.complete(refs::Names(names));
+        }
+        let shown = widgets::show_text(ui, "ai-gen-prompt", width, field);
+        typed = shown.changed;
+        submit = shown.submitted;
+        prompt_rect = shown.response.rect;
     });
     enhance::after_prompt(app, ui, prompt_rect, enhancing.as_ref(), typed);
     // The scene of the selected layer made with regions is kept in it as it is typed.
@@ -2000,14 +1953,13 @@ struct ButtonRow {
 /// row of its own above. A running generation shows its progress and Cancel instead. Returns
 /// whether Generate was pressed.
 fn button_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, job: Option<&JobInfo>, current: &Model, row: ButtonRow) -> bool {
-    let t = Tokens::get(ui.ctx());
     let (mut clicked, mut cancel) = (false, None);
     if row.option_row {
         ui.horizontal(|ui| option_of(app, ui, row.kind, current));
     }
     ui.horizontal(|ui| {
         if let Some(job) = job {
-            ui.add(egui::ProgressBar::new(job.progress.clamp(0.0, 1.0)).desired_width((row.width - 84.0).max(40.0)).desired_height(6.0).fill(t.accent));
+            widgets::job_bar(ui, job, (row.width - 84.0).max(40.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if widgets::secondary_button(ui, tr("Cancel"), 70.0).clicked() {
                     cancel = Some(job.id);
@@ -2094,7 +2046,7 @@ fn price_note(app: &PhotocraftApp, model: &Model) -> (String, String) {
     let mut tip = tr("From OpenAI's published image prices for this quality. The prompt adds a fraction of a cent.").to_string();
     if estimate.is_some_and(|e| e.approximate) {
         tip.push(' ');
-        tip.push_str(tr("≈: OpenAI publishes prices for three sizes of GPT Image 2 only, so other sizes and GPT Image 2.5 are estimated from those."));
+        tip.push_str(tr("≈: OpenAI publishes prices for three sizes of GPT Image 2 only, so other sizes and GPT Image 2.5 and 2.6 are estimated from those."));
     }
     tip.push(' ');
     tip.push_str(tr("\"last\" is what the previous image was billed, from the tokens OpenAI reported."));
@@ -2210,7 +2162,7 @@ fn status_bar(ui: &mut egui::Ui, status: &Status) -> Option<StatusClick> {
         ui.spacing_mut().item_spacing.x = 0.0;
         if status.tone == Tone::Warning {
             let (r, _) = ui.allocate_exact_size(vec2(STATUS_ICON, STATUS_ICON - 2.0), egui::Sense::hover());
-            crate::icons::paint(ui, egui::Rect::from_center_size(r.center() - vec2(2.0, 0.0), vec2(14.0, 14.0)), "triangle-alert", 12.0, t.warning);
+            crate::ai_widgets::paint_icon(ui, egui::Rect::from_center_size(r.center() - vec2(2.0, 0.0), vec2(14.0, 14.0)), "triangle-alert", 12.0, t.warning);
         }
         let text_width = status.text_width(width);
         let color = match status.tone {
@@ -2234,7 +2186,7 @@ fn status_bar(ui: &mut egui::Ui, status: &Status) -> Option<StatusClick> {
             let icon = |ui: &mut egui::Ui, name: &str, color: egui::Color32, sense: egui::Sense| {
                 let (r, resp) = ui.allocate_exact_size(vec2(STATUS_ICON, STATUS_ICON - 2.0), sense);
                 let color = if resp.hovered() { t.text } else { color };
-                crate::icons::paint(ui, egui::Rect::from_center_size(r.center(), vec2(14.0, 14.0)), name, 12.0, color);
+                crate::ai_widgets::paint_icon(ui, egui::Rect::from_center_size(r.center(), vec2(14.0, 14.0)), name, 12.0, color);
                 resp
             };
             if let Some(tip) = &status.cost {
@@ -2578,7 +2530,8 @@ fn label(ui: &mut egui::Ui, text: &str) {
 fn text_row(ui: &mut egui::Ui, obj: &mut Map<String, Value>, key: &str, title: &str, hint: &str) {
     label(ui, title);
     let mut s = text_of(obj, key);
-    ui.add(egui::TextEdit::singleline(&mut s).desired_width(field_width(ui)).hint_text(hint));
+    let width = field_width(ui);
+    widgets::show_text(ui, ("ai-text-row", key), width, widgets::plain(title, &mut s).placeholder(hint.to_string()));
     obj.insert(key.into(), json!(s));
     ui.end_row();
 }
@@ -2617,7 +2570,8 @@ fn file_row(ui: &mut egui::Ui, obj: &mut Map<String, Value>, key: &str, title: &
             widgets::dropdown_search(ui, &format!("ai-file-{key}"), tr(title), &mut cur, &options, field_width(ui));
         }
         None => {
-            ui.add(egui::TextEdit::singleline(&mut cur).desired_width(field_width(ui)).hint_text(tr("Not set")));
+            let width = field_width(ui);
+            widgets::show_text(ui, ("ai-file-row", key), width, widgets::plain(title, &mut cur).placeholder(tr("Not set")));
         }
     }
     obj.insert(key.into(), json!(cur));
@@ -2673,12 +2627,13 @@ fn push_model(ai: &mut Map<String, Value>, f: &mut Map<String, Value>, mut model
 /// ComfyUI that runs local models (the key is older than the name); `folders` the models folders
 /// it reads.
 /// `fill` is Generative Fill: the model Edit › Fill's AI Gen contents runs.
-const PAGES: [(&str, &str); 7] = [
+const PAGES: [(&str, &str); 8] = [
     ("models", "Manage Models"),
     ("keys", "API Keys"),
     ("enhance", "Prompt Enhancement"),
     (fill::PAGE, "Generative Fill"),
     (remove_bg::PAGE, "Remove BG"),
+    (upscale::PAGE, "Upscale"),
     ("server", "Engine"),
     ("folders", "Model Folders"),
 ];
@@ -2835,7 +2790,7 @@ fn group_header(ui: &mut egui::Ui, group: Group, count: usize, folded: bool, not
     let corners = if folded { egui::CornerRadius::same(r) } else { egui::CornerRadius { nw: r, ne: r, sw: 0, se: 0 } };
     ui.painter().rect_filled(rect, corners, tone.gamma_multiply(if resp.hovered() { 0.3 } else { 0.22 }));
     let chevron = egui::Rect::from_center_size(egui::pos2(rect.left() + 12.0, rect.center().y), vec2(12.0, 12.0));
-    crate::icons::paint(ui, chevron, if folded { "chevron-right" } else { "chevron-down" }, 12.0, t.text_dim);
+    crate::ai_widgets::paint_icon(ui, chevron, if folded { "chevron-right" } else { "chevron-down" }, 12.0, t.text_dim);
     let mut job = egui::text::LayoutJob::default();
     job.append(tr(group.title()), 0.0, egui::TextFormat::simple(crate::theme::medium(11.5), t.text));
     job.append(&format!("  {count}"), 0.0, egui::TextFormat::simple(egui::FontId::proportional(11.0), t.text_faint));
@@ -2930,6 +2885,7 @@ pub fn prefs_section(ui: &mut egui::Ui, obj: &mut Map<String, Value>, f: &mut Ma
                 "enhance" => enhance::page(ui, &mut ai, f),
                 fill::PAGE => fill::page(ui, &mut ai, f),
                 remove_bg::PAGE => remove_bg::page(ui, f),
+                upscale::PAGE => upscale::page(ui, &mut ai, f),
                 "folders" => folders::page(ui, f, busy),
                 _ => server_page(ui, &mut ai, f),
             });
@@ -2948,8 +2904,15 @@ fn status_line(ui: &mut egui::Ui, f: &Map<String, Value>, hint: &str, width: f32
     let t = Tokens::get(ui.ctx());
     let (text, color, size) = match f.get(STATUS).and_then(Value::as_object) {
         Some(status) => {
-            let error = status.get("error").and_then(Value::as_bool).unwrap_or(false);
-            (status.get("text").and_then(Value::as_str).unwrap_or("").to_string(), if error { t.danger } else { t.text_faint }, 11.5)
+            let text = status.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+            if status.get("error").and_then(Value::as_bool).unwrap_or(false) {
+                ui.scope(|ui| {
+                    ui.set_max_width(width);
+                    widgets::error_card(ui, &text);
+                });
+                return;
+            }
+            (text, t.text_faint, 11.5)
         }
         None => (tr(hint).to_string(), t.text_faint, 11.0),
     };
@@ -2993,7 +2956,7 @@ fn engine_card(ui: &mut egui::Ui, setup: &Value, f: &mut Map<String, Value>, wid
         ui.set_width(width - 26.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            ui.add(crate::icons::image("monitor", 24.0, if route.is_empty() && !managed { t.text_faint } else { t.icon }));
+            crate::ai_widgets::icon(ui, "monitor", 24.0, if route.is_empty() && !managed { t.text_faint } else { t.icon });
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -3074,7 +3037,7 @@ fn server_page(ui: &mut egui::Ui, ai: &mut Map<String, Value>, f: &mut Map<Strin
         label(ui, "Address");
         ui.horizontal(|ui| {
             let mut url = text_of(ai, "comfyUrl");
-            ui.add(egui::TextEdit::singleline(&mut url).desired_width(240.0).hint_text("http://127.0.0.1:8188"));
+            widgets::show_text(ui, "ai-comfy-url", 240.0, widgets::plain("Address", &mut url).placeholder("http://127.0.0.1:8188"));
             ai.insert("comfyUrl".into(), json!(url));
             let connect = ui.add_enabled_ui(!busy, |ui| widgets::secondary_button(ui, tr("Connect"), 80.0)).inner;
             if connect.on_hover_text(tr("Check the server (starting it if that is switched on below) and read the model files it has")).clicked() {
@@ -3140,7 +3103,11 @@ fn server_page(ui: &mut egui::Ui, ai: &mut Map<String, Value>, f: &mut Map<Strin
         ui.add_space(2.0);
         ui.scope(|ui| {
             ui.set_max_width(520.0);
-            ui.add(egui::Label::new(RichText::new(text).color(if error { t.danger } else { t.text_dim }).size(11.5)).wrap().selectable(true));
+            if error {
+                widgets::error_card(ui, text);
+            } else {
+                ui.add(egui::Label::new(RichText::new(text).color(t.text_dim).size(11.5)).wrap().selectable(true));
+            }
         });
     }
     // What the server offers, once it has been read.
@@ -3181,7 +3148,7 @@ fn launch_settings(ui: &mut egui::Ui, ai: &mut Map<String, Value>, f: &mut Map<S
             ui.horizontal(|ui| {
                 let mut v = text_of(&launch, key);
                 // "Not set", not a sample path: a sample reads as if the field were filled in.
-                ui.add(egui::TextEdit::singleline(&mut v).desired_width(300.0).hint_text(tr("Not set"))).on_hover_text(tr(tip));
+                widgets::show_text(ui, ("ai-launch", key), 300.0, widgets::plain(title, &mut v).placeholder(tr("Not set"))).response.on_hover_text(tr(tip));
                 launch.insert(key.into(), json!(v));
                 // Python has no file type to filter by outside Windows: there the path is typed.
                 if (key != "python" || cfg!(windows)) && ui.add_enabled_ui(!busy, |ui| widgets::secondary_button(ui, tr("Browse…"), 72.0)).inner.clicked() {
@@ -3192,7 +3159,8 @@ fn launch_settings(ui: &mut egui::Ui, ai: &mut Map<String, Value>, f: &mut Map<S
         }
         label(ui, "Arguments");
         let mut v = text_of(&launch, "args");
-        ui.add(egui::TextEdit::multiline(&mut v).desired_rows(3).desired_width(380.0).hint_text(tr("Not set (main.py)")))
+        widgets::show_text(ui, "ai-launch-args", 380.0, widgets::plain("Arguments", &mut v).lines(3).placeholder(tr("Not set (main.py)")))
+            .response
             .on_hover_text(tr("The script and its options, as on ComfyUI's command line. Leave out --port: the address above decides it"));
         // One line: a pasted command line with line breaks is still one command.
         launch.insert("args".into(), json!(v.replace(['\r', '\n'], " ")));
@@ -3303,7 +3271,7 @@ pub(super) fn key_card(
             ui.label(RichText::new(state).color(color).size(11.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let icon = crate::icons::button(ui, "external-link", 18.0, false, url);
+                let icon = crate::ai_widgets::icon_button(ui, "external-link", 18.0, false, url);
                 let link = ui.add(
                     egui::Label::new(RichText::new(format!("{} {host}", tr("Get a key at"))).color(t.accent_text).size(11.5).underline()).sense(egui::Sense::click()),
                 );
@@ -3316,10 +3284,14 @@ pub(super) fn key_card(
         ui.horizontal(|ui| {
             let hint = if saved { tr("Saved. Paste a new key to replace it") } else { tr("Paste your API key") };
             let field_width = if saved { ui.available_width() - 90.0 } else { ui.available_width() };
-            let field = ui.add(egui::TextEdit::singleline(&mut key).password(true).desired_width(field_width.max(120.0)).hint_text(hint));
+            let named = craft::ui::text::TextField::new(format!("{label} {}", tr("API key")), craft::ui::contract::Bind::bound(&mut key));
+            let mut field = named.masked().placeholder(hint);
             if front && *focus_once {
-                field.request_focus();
-                field.scroll_to_me(Some(egui::Align::Center));
+                field = field.request_focus(craft::ui::runtime::focus::FocusRequest::Take);
+            }
+            let field = widgets::show_text(ui, ("ai-key", name), field_width.max(120.0), field);
+            if front && *focus_once {
+                field.response.scroll_to_me(Some(egui::Align::Center));
             }
             if saved {
                 widgets::checkbox(ui, &mut remove, tr("Remove"));
@@ -3523,12 +3495,6 @@ fn models_page(ui: &mut egui::Ui, ai: &mut Map<String, Value>, f: &mut Map<Strin
     });
     // What needs doing before a model can run is said in the open, not in a tooltip: a provider
     // without its key, a server that could not be read.
-    let problem = |ui: &mut egui::Ui, text: &str, color: egui::Color32| {
-        ui.scope(|ui| {
-            ui.set_max_width(page);
-            ui.add(egui::Label::new(RichText::new(text).color(color).size(11.5)).wrap().selectable(true));
-        });
-    };
     if let Some(first) = missing.first().copied() {
         let names: Vec<&str> = missing.iter().map(|p| p.label()).collect();
         let mut add = false;
@@ -3546,7 +3512,10 @@ fn models_page(ui: &mut egui::Ui, ai: &mut Map<String, Value>, f: &mut Map<Strin
         }
     }
     if let Some((text, true)) = &status {
-        problem(ui, text, t.danger);
+        ui.scope(|ui| {
+            ui.set_max_width(page);
+            widgets::error_card(ui, text);
+        });
     }
     ui.add_space(8.0);
 
@@ -3703,13 +3672,13 @@ fn models_page(ui: &mut egui::Ui, ai: &mut Map<String, Value>, f: &mut Map<Strin
                             );
                             tools.spacing_mut().item_spacing.x = 0.0;
                             if let Some((lack, icon, tip)) = &fix {
-                                if crate::icons::button(&mut tools, icon, 20.0, false, tip).clicked() {
+                                if crate::ai_widgets::icon_button(&mut tools, icon, 20.0, false, tip).clicked() {
                                     act = Some((*lack).clone());
                                 }
                                 used += 24.0;
                             }
                             if on || resp.hovered() {
-                                if crate::icons::button(&mut tools, "trash", 20.0, false, tr("Remove this model")).clicked() {
+                                if crate::ai_widgets::icon_button(&mut tools, "trash", 20.0, false, tr("Remove this model")).clicked() {
                                     remove = Some(i);
                                 }
                                 used += 24.0;
@@ -3717,12 +3686,12 @@ fn models_page(ui: &mut egui::Ui, ai: &mut Map<String, Value>, f: &mut Map<Strin
                             if on {
                                 let down = tools
                                     .add_enabled_ui(below.is_some(), |ui| {
-                                        crate::icons::button(ui, "chevron-down", 20.0, false, tr("Move down: later in the AI Gen panel's model list"))
+                                        crate::ai_widgets::icon_button(ui, "chevron-down", 20.0, false, tr("Move down: later in the AI Gen panel's model list"))
                                     })
                                     .inner;
                                 let up = tools
                                     .add_enabled_ui(above.is_some(), |ui| {
-                                        crate::icons::button(ui, "chevron-up", 20.0, false, tr("Move up: earlier in the AI Gen panel's model list"))
+                                        crate::ai_widgets::icon_button(ui, "chevron-up", 20.0, false, tr("Move up: earlier in the AI Gen panel's model list"))
                                     })
                                     .inner;
                                 if let (true, Some(to)) = (down.clicked(), below) {
@@ -4107,7 +4076,9 @@ fn model_settings(ui: &mut egui::Ui, m: &mut Map<String, Value>, files: Option<&
                 let mut text = text_of(m, "workflow");
                 ui.vertical(|ui| {
                     ui.set_max_width(field_width(ui) + 8.0);
-                    ui.add(egui::TextEdit::multiline(&mut text).desired_rows(6).desired_width(field_width(ui)).font(egui::TextStyle::Monospace).hint_text("{ \"1\": { \"class_type\": … } }"));
+                    let width = field_width(ui);
+                    let field = widgets::plain("Workflow", &mut text).lines(6).mono().placeholder("{ \"1\": { \"class_type\": … } }");
+                    widgets::show_text(ui, "ai-workflow", width, field);
                     ui.label(
                         RichText::new(tr("ComfyUI › Workflow › Export (API). Use %prompt%, %negative%, %width%, %height%, %seed%, %steps% and %cfg% where those values go."))
                             .color(t.text_faint)
@@ -4149,6 +4120,17 @@ fn model_settings(ui: &mut egui::Ui, m: &mut Map<String, Value>, files: Option<&
                 }
             }
             let takes_loras = family != Family::Custom && (!family.uses_checkpoint() || family == Family::Checkpoint);
+            if family == Family::SenseNovaU1 {
+                // Its Turbo LoRA only: the checkpoint takes no LoRAs of the user's.
+                file_row(ui, m, "lora", "Speed LoRA", folder("loras"), true);
+                ui.label("");
+                ui.label(
+                    RichText::new(tr("Turbo: the 8-step LoRA, 8 steps, CFG 1. Without it: 50 steps, CFG 4."))
+                        .color(t.text_faint)
+                        .size(11.0),
+                );
+                ui.end_row();
+            }
             if takes_loras {
                 file_row(ui, m, "lora", "Speed LoRA", folder("loras"), true);
                 if !text_of(m, "lora").is_empty() {
@@ -4184,7 +4166,7 @@ fn model_settings(ui: &mut egui::Ui, m: &mut Map<String, Value>, files: Option<&
             ui.label(RichText::new(provider.label()).color(t.text));
             ui.end_row();
             let example = match provider {
-                Provider::Openai => "gpt-image-2.5-sunburst",
+                Provider::Openai => "gpt-image-2.6-sunburst",
                 Provider::Xai => "grok-imagine-image-2.0",
                 Provider::Meta => "muse-image-1.0",
                 Provider::Bfl => "flux-3-image",
@@ -4319,11 +4301,18 @@ fn browse(app: &mut PhotocraftApp, f: &mut Map<String, Value>, python: bool) {
         if python { near(&current.python).or_else(|| Some(current.folder.clone())) } else { Some(current.folder.clone()).or_else(|| near(&current.python)) }
             .filter(|d| !d.trim().is_empty());
     let extensions = Some(vec![if python { "exe" } else { "py" }.to_string()]);
-    let asked = app.ask_file(crate::file_dialog::FileDialogRequest::Open { multiple: false, initial_dir, extensions }, |app, answer| {
-        let crate::file_dialog::FileDialogAnswer::Paths(paths) = answer else { return Ok(Value::Null) };
-        let Some(path) = paths.first() else { return Ok(Value::Null) };
-        let Some(d) = app.ui.dialogs.iter_mut().find(|d| crate::prefs_ui::is_preferences(&d.fields)) else { return Ok(Value::Null) };
-        picked(&mut d.fields, path);
+    let mut request = craft::host::PickRequest::open("comfyLaunch");
+    if let Some(ext) = extensions.as_ref().and_then(|e| e.first()) {
+        request = request.filter(if python { "Python" } else { "ComfyUI main.py" }, &[ext.as_str()]);
+    }
+    if let Some(dir) = initial_dir {
+        request = request.directory(dir);
+    }
+    let asked = app.ask_file(request, |app, answer| {
+        let craft::host::Picked::Paths(paths) = answer else { return Ok(Value::Null) };
+        let Some(path) = paths.first().map(|p| p.to_string_lossy().into_owned()) else { return Ok(Value::Null) };
+        let Some(fields) = crate::prefs_ui::generative_ai_fields(app) else { return Ok(Value::Null) };
+        picked(&mut fields.lock().unwrap_or_else(std::sync::PoisonError::into_inner), &path);
         Ok(Value::Null)
     });
     if let Err(e) = asked {
@@ -4364,6 +4353,7 @@ pub fn after_body(app: &mut PhotocraftApp, f: &mut Map<String, Value>) {
     folders::ensure_listed(app, f);
     enhance::follow(app, f);
     remove_bg::follow_install(app, f);
+    upscale::follow_install(app, f);
     // The list's folded groups are a view, not a setting to confirm: kept at once.
     if let Some(folded) = f.get("values").and_then(|v| v.pointer("/integrations/ai/listCollapsed")).and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
         && app.session.prefs().integrations.ai.list_collapsed != folded
@@ -4435,6 +4425,8 @@ pub fn after_body(app: &mut PhotocraftApp, f: &mut Map<String, Value>) {
         _ if enhance::page_action(app, f, &action) => {}
         // Remove BG's Install and Stop.
         _ if remove_bg::page_action(app, f, &action) => {}
+        // Upscale's Install and Stop.
+        _ if upscale::page_action(app, f, &action) => {}
         // Models were reset or removed: the LoRAs added for them in the panel go with their own.
         _ if action.starts_with(PANEL_LORAS) => {
             for id in action.trim_start_matches(PANEL_LORAS).lines() {
@@ -4548,6 +4540,69 @@ pub fn load_keys(app: &mut PhotocraftApp) {
     }
 }
 
+/// A pointer event on the canvas, in document pixels: what the Regions boxes and Remove BG's dots
+/// take while they have the pointer ([`wants_pointer`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CanvasEvent {
+    /// The primary button goes down.
+    Down { x: f64, y: f64 },
+    /// The pointer moves with the button down.
+    Move { x: f64, y: f64 },
+    /// The button comes up.
+    Up { x: f64, y: f64 },
+}
+
+/// The canvas's mapping between document pixels and the screen, as the AI overlays use it.
+pub struct ViewXform {
+    /// The canvas on screen.
+    pub rect: egui::Rect,
+    view: craft::behavior::CanvasView,
+}
+
+impl ViewXform {
+    pub fn new(view: craft::behavior::CanvasView, rect: egui::Rect) -> Self {
+        Self { rect, view }
+    }
+
+    /// The screen point of document point (`x`, `y`).
+    pub fn to_screen(&self, x: f32, y: f32) -> egui::Pos2 {
+        self.view.to_screen(craft::behavior::kurbo::Point::new(f64::from(x), f64::from(y)))
+    }
+
+    /// The document point under screen point `p`.
+    pub fn to_doc(&self, p: egui::Pos2) -> [f64; 2] {
+        let d = self.view.to_doc(p);
+        [d.x, d.y]
+    }
+}
+
+/// Whether the AI overlays take the canvas's pointer this pass: the Regions boxes being edited, or
+/// Remove BG's dots being placed. The canvas then runs their tool instead of the selected one.
+pub fn wants_pointer(app: &PhotocraftApp) -> bool {
+    regions::editing(app) || remove_bg::placing(app)
+}
+
+/// A pointer event for the AI overlays; `clicks` is 2 for the press of a double-click.
+pub fn pointer(app: &mut PhotocraftApp, ev: CanvasEvent, mods: egui::Modifiers, clicks: u32) {
+    if let CanvasEvent::Down { x, y } = ev
+        && clicks >= 2
+        && regions::double_click(app, x, y)
+    {
+        return;
+    }
+    if !regions::pointer(app, ev) {
+        remove_bg::pointer(app, ev, mods);
+    }
+}
+
+/// The AI overlays over the canvas: the Regions boxes and Remove BG's dots. `hover` is the
+/// pointer over the canvas.
+pub fn paint_canvas(app: &mut PhotocraftApp, ui: &mut egui::Ui, xf: &ViewXform, hover: Option<egui::Pos2>) {
+    let painter = ui.painter_at(xf.rect);
+    regions::canvas(app, ui, &painter, xf, hover);
+    remove_bg::canvas(app, ui, &painter, xf, hover);
+}
+
 pub mod enhance;
 pub mod fill;
 pub(crate) mod folders;
@@ -4556,5 +4611,6 @@ mod refs;
 pub mod regions;
 pub mod remove_bg;
 mod styles;
+pub mod upscale;
 #[cfg(test)]
 mod tests;

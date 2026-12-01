@@ -3,7 +3,7 @@ use photocraft_engine::Session;
 use std::time::{Duration, Instant};
 
 /// An app with the stand-in network and engine, its folders in a folder of the test's own.
-fn app(scale: demo::Scale) -> (PhotocraftApp, tempfile::TempDir) {
+fn app(scale: demo::Scale) -> (Box<PhotocraftApp>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let mut app = PhotocraftApp::new(Session::new(), crate::Services::default());
     demo::install(&mut app, dir.path(), scale);
@@ -38,12 +38,12 @@ fn finish(app: &mut PhotocraftApp, ctx: &egui::Context) {
 #[test]
 fn the_wizard_is_in_the_file_menu_of_the_desktop_app_only() {
     let (mut with, _dir) = app(demo::Scale::Small);
-    let items = crate::menus::menu_items(&with);
-    let at = items.iter().position(|i| i.id == OPEN).expect("File \u{203a} Set Up Local AI\u{2026}");
+    let items = crate::menus::base_rows(&with);
+    let at = items.iter().position(|i| i.command.id == OPEN).expect("File \u{203a} Set Up Local AI\u{2026}");
     assert_eq!((items[at].label.as_str(), items[at].path.clone(), items[at].enabled), ("Set Up Local AI\u{2026}", vec!["File".to_string()], true));
     // A group of its own, above File Info.
-    assert_eq!((items[at - 1].id.as_str(), items[at + 1].id.as_str(), items[at + 2].id.as_str()), ("---", "---", "file.fileInfo"));
-    assert_eq!(items.iter().filter(|i| i.id == OPEN).count(), 1);
+    assert_eq!((items[at + 1].label.as_str(), items[at + 2].command.id.as_str()), ("---", "file.fileInfo"));
+    assert_eq!(items.iter().filter(|i| i.command.id == OPEN).count(), 1);
     assert!(crate::menus::is_live(OPEN));
     // Chosen from the menu, it opens on the first screen.
     let c = ctx();
@@ -55,7 +55,7 @@ fn the_wizard_is_in_the_file_menu_of_the_desktop_app_only() {
     assert_eq!((r["page"].as_str(), with.ui.ai_setup.existing), (Some("models"), true));
     // Without the desktop app's network and folders the item is there, greyed, and says why.
     let mut without = PhotocraftApp::new(Session::new(), crate::Services::default());
-    let item = crate::menus::menu_items(&without).into_iter().find(|i| i.id == OPEN).unwrap();
+    let item = crate::menus::base_rows(&without).into_iter().find(|i| i.command.id == OPEN).unwrap();
     assert!(!item.enabled);
     assert!(crate::menus::invoke(&mut without, &c, OPEN, json!({})).unwrap_err().contains("desktop app"));
     assert!(!without.ui.ai_setup.open);
@@ -138,7 +138,7 @@ fn a_small_card_starts_on_the_light_preset() {
 }
 
 /// [`app`] before this PC was looked at.
-fn app_without_probe() -> (PhotocraftApp, tempfile::TempDir) {
+fn app_without_probe() -> (Box<PhotocraftApp>, tempfile::TempDir) {
     let (mut app, dir) = app(demo::Scale::Real);
     app.ui.ai_setup.probe = None;
     (app, dir)
@@ -256,12 +256,14 @@ fn the_wizard_is_offered_once_at_first_launch_and_again_only_to_continue() {
 fn the_preferences_page_hands_over_to_the_wizard_after_saving_itself() {
     let (mut app, _dir) = app(demo::Scale::Small);
     let c = ctx();
-    let id = crate::prefs_ui::open_preferences(&mut app, photocraft_engine::prefs::GENERATIVE_AI.0);
+    crate::prefs_ui::open_preferences(&mut app, photocraft_engine::prefs::GENERATIVE_AI.0);
     // A change made in the dialog before the button is pressed.
-    app.ui.dialog_mut(id).unwrap().fields["values"]["integrations"]["ai"]["timeoutSeconds"] = json!(777);
+    let mut f = crate::prefs_ui::generative_ai_snapshot(&mut app).unwrap();
+    f["values"]["integrations"]["ai"]["timeoutSeconds"] = json!(777);
+    crate::prefs_ui::set_generative_ai(&mut app, &f).unwrap();
     request_from_prefs(&mut app, "open");
     draw(&mut app, &c);
-    assert!(app.ui.dialogs.is_empty(), "the dialog was confirmed, not left behind the wizard");
+    assert!(!crate::prefs_ui::window_open(&app), "the dialog was confirmed, not left behind the wizard");
     assert_eq!(app.session.prefs().integrations.ai.timeout_seconds, 777);
     assert!(app.ui.ai_setup.open && app.ui.ai_setup.page == Page::Pc);
     // Remove asks first; Repair with nothing set up says so on the screen.
@@ -364,9 +366,9 @@ fn an_installed_setup_can_lose_a_model_or_everything_without_being_taken_for_a_n
     let c = ctx();
     open(&mut app);
     assert!(set_up(&app), "the record says it is installed");
-    assert_eq!(crate::menus::menu_items(&app).into_iter().find(|i| i.id == OPEN).unwrap().label, "Local AI Setup\u{2026}");
+    assert_eq!(crate::menus::base_rows(&app).into_iter().find(|i| i.command.id == OPEN).unwrap().label, "Local AI Setup\u{2026}");
     let summary = summary(&app);
-    assert!(summary["text"].as_str().unwrap().contains("Installed: ComfyUI 0.45.0 \u{b7} 2 models"), "{summary}");
+    assert!(summary["text"].as_str().unwrap().contains("Installed: ComfyUI 0.46.0 \u{b7} 2 models"), "{summary}");
     assert_eq!((summary["installed"].as_bool(), summary["managed"].as_bool()), (Some(true), Some(true)));
     // The first screen says what is there, and the Models screen marks both installed.
     for page in [Page::Pc, Page::Models] {
@@ -462,7 +464,7 @@ fn a_comfyui_on_this_pc_is_a_choice_of_two_buttons_and_its_models_folder_is_fill
     // the two buttons in place of Next.
     let checks = app.ui.ai_setup.probe.clone().unwrap()["checks"].clone();
     let comfy = list(&checks, "").iter().find(|c| c["id"] == "comfy").cloned().unwrap();
-    assert_eq!((comfy["title"].as_str(), comfy["value"].as_str()), (Some("ComfyUI 0.45.0 detected"), Some("installed")));
+    assert_eq!((comfy["title"].as_str(), comfy["value"].as_str()), (Some("ComfyUI 0.46.0 detected"), Some("installed")));
     assert!(comfy["detail"].as_str().unwrap().contains(&folders[0]), "{comfy}");
     assert!(offer_choice(&app));
     draw(&mut app, &c);
@@ -524,12 +526,12 @@ fn an_older_comfyui_of_ones_own_is_told_what_will_not_run() {
     use_existing(&mut app);
     let c = ctx();
     let answer = |version: &str| json!({"folders": {}, "modelsFolders": [], "url": "http://127.0.0.1:8000", "version": version});
-    // 0.41.0: MOSS Image came with 0.42.0, FIBO 2 with 0.43.0, MiniMax H3 Image with 0.45.0.
+    // 0.41.0: MOSS Image came with 0.42.0, FIBO 2 with 0.43.0, MiniMax H3 Image with 0.45.0, SenseNova U1.6 with 0.46.0.
     connected(&mut app, Some(answer("0.41.0")));
     assert_eq!(their_version(&app), "0.41.0");
     let warning = version_warning(&app).unwrap();
-    assert!(warning.contains("0.41.0") && warning.contains("0.45.0") && warning.contains("Update ComfyUI"), "{warning}");
-    assert!(warning.contains("MOSS Image (0.42.0)") && warning.contains("FIBO 2 Dev (0.43.0)") && warning.contains("MiniMax H3 Image (0.45.0)") && !warning.contains("Qwen Image 2.1"), "{warning}");
+    assert!(warning.contains("0.41.0") && warning.contains("0.46.0") && warning.contains("Update ComfyUI"), "{warning}");
+    assert!(warning.contains("MOSS Image (0.42.0)") && warning.contains("FIBO 2 Dev (0.43.0)") && warning.contains("MiniMax H3 Image (0.45.0)") && warning.contains("SenseNova U1.6 (0.46.0)") && !warning.contains("Qwen Image 2.1"), "{warning}");
     let manifest = app.ui.ai_setup.manifest.clone().unwrap();
     let by_id = |id: &str| list(&manifest, "/models").iter().find(|m| m["id"] == id).cloned().unwrap();
     assert_eq!((needs_newer(&by_id("fibo-2-dev"), "0.41.0"), needs_newer(&by_id("qwen-image-2-1"), "0.41.0")), (Some("0.43.0"), None));
@@ -545,8 +547,12 @@ fn an_older_comfyui_of_ones_own_is_told_what_will_not_run() {
     connected(&mut app, Some(answer("0.44.1")));
     let warning = version_warning(&app).unwrap();
     assert!(warning.contains("MiniMax H3 Image") && !warning.contains("FIBO"), "{warning}");
+    // A 0.45, before SenseNova U1.6.
+    connected(&mut app, Some(answer("0.45.2")));
+    let warning = version_warning(&app).unwrap();
+    assert!(warning.contains("SenseNova U1.6") && !warning.contains("MiniMax"), "{warning}");
     // Recent enough, or not known: nothing is said.
-    for quiet in ["0.45.0", "0.46.1", "", "nightly"] {
+    for quiet in ["0.46.0", "0.47.1", "", "nightly"] {
         connected(&mut app, Some(answer(quiet)));
         assert_eq!(version_warning(&app), None, "{quiet}");
     }
@@ -602,7 +608,7 @@ fn a_local_generation_that_worked_ends_the_offer() {
     let (mut app, _dir) = app(demo::Scale::Small);
     assert!(!set_up(&app));
     // A cloud model's image says nothing about local AI.
-    crate::ai_gen_ui::finished(&mut app, &json!({"model": "gpt-image-2-5-sunburst", "seed": 1}));
+    crate::ai_gen_ui::finished(&mut app, &json!({"model": "gpt-image-2-6-sunburst", "seed": 1}));
     assert!(!set_up(&app));
     crate::ai_gen_ui::finished(&mut app, &json!({"model": "qwen-image-2-1", "seed": 1}));
     assert!(set_up(&app), "the user's own ComfyUI rendered: there is nothing to set up");
@@ -620,9 +626,12 @@ fn draw_focused(app: &mut PhotocraftApp, ctx: &egui::Context, focused: bool) {
     ctx.run_ui(input, |ui| window(app, ui.ctx())).textures_delta.clear();
 }
 
+/// Text a stand-in writes, shared with the test.
+type Shared = std::sync::Arc<std::sync::Mutex<String>>;
+
 /// An app whose stand-in has FLUX.3 Klein (gated) ticked beside Qwen Image 2.1, on the Models
 /// screen; the token its file opens to; and what the app saved as its keys file.
-fn gated_app() -> (PhotocraftApp, tempfile::TempDir, std::sync::Arc<std::sync::Mutex<String>>, std::sync::Arc<std::sync::Mutex<String>>) {
+fn gated_app() -> (Box<PhotocraftApp>, tempfile::TempDir, Shared, Shared) {
     let (mut app, dir) = app(demo::Scale::Small);
     let accepted = demo::install(&mut app, dir.path(), demo::Scale::Gated);
     let saved = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
@@ -719,7 +728,8 @@ fn a_moved_file_or_a_refused_sign_in_is_said_as_it_is() {
     let (mut app, _dir, _accepted, saved2) = gated_app();
     draw(&mut app, &c);
     demo::sign_in(&mut app);
-    app.session.ai.set_hf(&photocraft_aisetup::hf::Credentials { access: "revoked-token".into(), ..app.session.ai.hf() });
+    let hf = app.session.ai.hf();
+    app.session.ai.set_hf(&photocraft_aisetup::hf::Credentials { access: "revoked-token".into(), ..hf });
     refresh_hf(&mut app);
     assert!(hf_flag(&app, "signedIn"));
     check_access(&mut app);
@@ -970,8 +980,7 @@ fn the_model_folders_page_says_whose_each_folder_is_and_lists_what_it_has() {
     let s = summary(&app);
     assert_eq!((s["route"].as_str(), s["managed"].as_bool()), (Some("managed"), Some(true)));
     assert!(!s["engineVersion"].as_str().unwrap().is_empty() && !s["engineFolder"].as_str().unwrap().is_empty(), "{s}");
-    let d = app.ui.dialogs.iter().position(|d| crate::prefs_ui::is_preferences(&d.fields)).unwrap();
-    let mut f = std::mem::take(&mut app.ui.dialogs[d].fields);
+    let mut f = crate::prefs_ui::generative_ai_snapshot(&mut app).unwrap();
     let c = ctx();
     // A few frames of the page and what it asks for after it: the folders are read once.
     let frames = |app: &mut PhotocraftApp, f: &mut serde_json::Map<String, Value>| {
@@ -1052,4 +1061,43 @@ fn the_model_folders_page_says_whose_each_folder_is_and_lists_what_it_has() {
     f.insert("__aiPage".into(), json!("server"));
     f.remove("__aiAction");
     frames(&mut app, &mut f);
+}
+
+/// The wheel over the model list scrolls the list and leaves the document under the wizard where it was.
+#[test]
+fn the_wheel_over_the_wizard_scrolls_its_list_and_not_the_canvas() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let (mut app, _dir) = app(demo::Scale::Real);
+    // Larger than the canvas shows, so a wheel that reached it would scroll it.
+    app.run("file.new", json!({"width": 4000, "height": 3000})).unwrap();
+    open(&mut app);
+    app.ui.ai_setup.page = Page::Models;
+    let ctx = app.ctx().clone();
+    let mut h = Harness::builder().with_size(egui::vec2(1440.0, 1000.0)).with_max_steps(64).with_context(ctx).build_eframe(move |_| app);
+    h.run_steps(8);
+    let canvas = h.state().last_canvas_rect;
+    let view = |h: &Harness<'_, Box<PhotocraftApp>>| {
+        let v = &h.state().ui.views[0];
+        (v.center, v.zoom)
+    };
+    let first = h.query_all_by_label("Ming Image 0.2 Design").next().expect("its row").rect().top();
+    // Into the model list, under the heading.
+    let at = h.get_by_label("Choose your models").rect().center() + egui::vec2(0.0, 200.0);
+    assert!(canvas.contains(at), "the wizard lies over the canvas: {at:?} in {canvas:?}");
+    let shown = view(&h);
+    h.hover_at(at);
+    h.run_steps(1);
+    for _ in 0..3 {
+        h.event(egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(2);
+    }
+    let after = h.query_all_by_label("Ming Image 0.2 Design").next().expect("its row").rect().top();
+    assert!(after < first - 20.0, "the model list scrolls: {first} to {after}");
+    assert_eq!(view(&h), shown, "the canvas under the wizard stays where it was");
 }

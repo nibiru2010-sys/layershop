@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use super::{FILTER, Filter, GENERATE, GOTO, SELECTED, Standing, model_of, tr};
 use crate::PhotocraftApp;
 use crate::theme::Tokens;
-use crate::widgets;
+use crate::ai_widgets as widgets;
 
 /// The page's key among the section's pages.
 pub(super) const PAGE: &str = "fill";
@@ -108,12 +108,10 @@ pub fn run(app: &mut PhotocraftApp, typed: &str) -> Result<Value, String> {
 }
 
 /// Open Preferences on Generative AI › Generative Fill.
-pub fn open_settings(app: &mut PhotocraftApp) -> u64 {
-    let id = crate::prefs_ui::open_preferences(app, photocraft_engine::prefs::GENERATIVE_AI.0);
-    if let Some(d) = app.ui.dialog_mut(id) {
-        d.fields.insert(super::PAGE.into(), json!(PAGE));
-    }
-    id
+pub fn open_settings(app: &mut PhotocraftApp) {
+    super::open_generative_ai(app, |f| {
+        f.insert(super::PAGE.into(), json!(PAGE));
+    });
 }
 
 // ---------- Preferences › Generative AI › Generative Fill ----------
@@ -282,7 +280,9 @@ pub(super) fn page(ui: &mut egui::Ui, ai: &mut Map<String, Value>, f: &mut Map<S
         }
         label(ui, "Empty prompt:");
         ui.vertical(|ui| {
-            ui.add(egui::TextEdit::multiline(&mut s.empty_prompt).desired_rows(3).desired_width(field))
+            let empty = widgets::plain("Empty prompt", &mut s.empty_prompt).lines(3);
+            widgets::show_text(ui, "ai-fill-empty-prompt", field, empty)
+                .response
                 .on_hover_text(tr("What the model is told when the Fill dialog's prompt is left empty."));
             if s.empty_prompt.trim() != photocraft_aigen::fill::DEFAULT_EMPTY_PROMPT && link(ui, tr("Restore the default")) {
                 s.empty_prompt = photocraft_aigen::fill::DEFAULT_EMPTY_PROMPT.to_string();

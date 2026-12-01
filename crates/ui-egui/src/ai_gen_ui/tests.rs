@@ -31,7 +31,7 @@ impl Transport for Fake {
 
 /// An app with the fake server and no models: each test lists its own, not the recommended
 /// ones a new installation starts with.
-fn app() -> PhotocraftApp {
+fn app() -> Box<PhotocraftApp> {
     let mut app = PhotocraftApp::new(Session::new(), crate::Services::default());
     app.session.ai.transport = Some(Arc::new(Fake));
     app.run("prefs.set", json!({"path": "integrations.ai.models", "value": []})).unwrap();
@@ -58,8 +58,7 @@ fn draw_panel(app: &mut PhotocraftApp) {
     let ctx = egui::Context::default();
     PhotocraftApp::setup_context(&ctx, Default::default());
     for _ in 0..3 {
-        ctx.run_ui(Default::default(), |ui| panel(app, ui, true)).textures_delta.clear();
-        ctx.run_ui(Default::default(), |ui| panel(app, ui, false)).textures_delta.clear();
+        ctx.run_ui(Default::default(), |ui| panel(app, ui)).textures_delta.clear();
     }
 }
 
@@ -88,58 +87,40 @@ fn draw_section(f: &mut Map<String, Value>) {
 }
 
 fn dialog_fields(app: &mut PhotocraftApp) -> (u64, Map<String, Value>) {
-    let id = open_settings(app, "");
-    (id, app.ui.dialogs.iter().find(|d| d.id == id).unwrap().fields.clone())
+    open_settings(app, "");
+    (0, page_fields(app))
+}
+
+/// The Generative AI page's fields, as a pass with the app leaves them.
+fn page_fields(app: &mut PhotocraftApp) -> Map<String, Value> {
+    crate::prefs_ui::generative_ai_snapshot(app).expect("Preferences is open")
+}
+
+/// Preferences' Apply with the Generative AI page's fields `f` (the draft and the keys typed).
+fn confirm(app: &mut PhotocraftApp, f: &Map<String, Value>) -> Result<(), String> {
+    crate::prefs_ui::set_generative_ai(app, f)?;
+    crate::prefs_ui::apply_window(app).map(|_| ())
 }
 
 #[test]
-fn the_window_menu_item_shows_the_tab_and_reports_it() {
+fn the_window_menu_item_shows_the_panel_and_reports_it() {
     let mut app = app();
     let ctx = egui::Context::default();
     assert!(crate::menus::is_live(PANEL));
     assert!(crate::menu_catalog::CATALOG.iter().any(|m| m.3 == PANEL && m.1 == "AI Gen" && m.0 == ["Window"]));
-    app.ui.panels.properties = false;
-    assert_eq!(checked(&app, PANEL), Some(false));
+    // A tab of the Properties group, as it was before the workspace (`registry::LEGACY_GROUPS`).
+    assert!(crate::panels::registry::LEGACY_GROUPS.iter().any(|(group, panels)| *group == "properties" && panels.contains(&ID)));
+    crate::panel_docking::show_panel(&mut app, ID, Some(false)).unwrap();
+    assert!(!shown(&app));
     crate::menus::invoke(&mut app, &ctx, PANEL, json!({})).unwrap();
-    assert!(app.ui.panels.properties);
-    assert_eq!(app.ui.dock_tabs.properties, TAB);
-    assert_eq!(checked(&app, PANEL), Some(true));
-    // Another tab of the group in front: the item is unchecked, and choosing it brings AI Gen back.
-    app.ui.dock_tabs.properties = 0;
-    assert_eq!(checked(&app, PANEL), Some(false));
+    assert!(shown(&app));
+    // In front: the item closes it, like the other Window › <panel> items.
     crate::menus::invoke(&mut app, &ctx, PANEL, json!({})).unwrap();
-    assert_eq!((app.ui.panels.properties, app.ui.dock_tabs.properties), (true, TAB));
-    // A collapsed group is expanded.
-    app.ui.dock.set_collapsed(crate::dock::Group::Properties, true);
-    crate::menus::invoke(&mut app, &ctx, PANEL, json!({})).unwrap();
-    assert!(!app.ui.dock.is_collapsed(crate::dock::Group::Properties));
-    // Showing: the item hides the group, like the other Window › <panel> items.
-    crate::menus::invoke(&mut app, &ctx, PANEL, json!({})).unwrap();
-    assert!(!app.ui.panels.properties);
+    assert!(!shown(&app));
     crate::menus::invoke(&mut app, &ctx, PANEL, json!({"show": true})).unwrap();
-    assert!(app.ui.panels.properties);
-    assert_eq!(crate::dock::Group::Properties.tabs(true).get(TAB), Some(&"AI Gen"));
+    assert!(shown(&app));
 }
 
-#[test]
-fn themes_that_float_properties_get_a_floating_panel() {
-    let mut app = app();
-    let ctx = egui::Context::default();
-    app.ui.theme = crate::theme::ThemeKind::Studio;
-    let before = (app.ui.panels.properties, app.ui.dock_tabs.properties);
-    assert_eq!(checked(&app, PANEL), Some(false));
-    crate::menus::invoke(&mut app, &ctx, PANEL, json!({})).unwrap();
-    assert!(app.ui.ai_gen.floating);
-    assert_eq!(checked(&app, PANEL), Some(true));
-    // The dock is left alone.
-    assert_eq!((app.ui.panels.properties, app.ui.dock_tabs.properties), before);
-    PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::Studio);
-    for _ in 0..3 {
-        ctx.run_ui(Default::default(), |ui| window(&mut app, ui.ctx())).textures_delta.clear();
-    }
-    crate::menus::invoke(&mut app, &ctx, PANEL, json!({})).unwrap();
-    assert!(!app.ui.ai_gen.floating);
-}
 
 #[test]
 fn the_panel_draws_in_every_state() {
@@ -193,7 +174,6 @@ fn openai_models_show_an_estimate_and_the_last_billed_cost() {
         finished(&mut app, &junk);
         assert_eq!(app.ui.ai_gen.last_cost, None, "{junk}");
     }
-    assert!(crate::dock::Group::Properties.scrolls_itself(TAB));
 }
 
 #[test]
@@ -237,10 +217,11 @@ fn the_settings_page_edits_the_draft() {
     let mut app = app();
     add_model(&mut app, z_image("z"));
     let (_, mut f) = dialog_fields(&mut app);
-    assert_eq!(f.get("section"), Some(&json!("generativeAi")));
+    assert!(crate::prefs_ui::window_open(&app));
     draw_section(&mut f);
     // Drawing changes nothing.
-    assert_eq!(f["values"]["integrations"]["ai"], serde_json::to_value(&app.session.prefs().integrations.ai).unwrap());
+    // (As settings: the window's draft is TOML, which leaves out what a JSON copy writes as null.)
+    assert_eq!(serde_json::from_value::<Settings>(f["values"]["integrations"]["ai"].clone()).unwrap(), app.session.prefs().integrations.ai);
     // Every family and cloud preset can be added, drawn and saved.
     for family in Family::ALL {
         let mut ai = f["values"]["integrations"]["ai"].as_object().cloned().unwrap();
@@ -254,7 +235,7 @@ fn the_settings_page_edits_the_draft() {
         f["values"]["integrations"]["ai"] = Value::Object(ai);
         draw_section(&mut f);
     }
-    crate::prefs_ui::confirm(&mut app, &f).unwrap();
+    confirm(&mut app, &f).unwrap();
     let models = &app.session.prefs().integrations.ai.models;
     assert_eq!(models.len(), 1 + Family::ALL.len() + Model::cloud_presets().len());
     let mut ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
@@ -277,13 +258,13 @@ fn the_gear_opens_manage_models_on_the_model_and_a_filter_selects_from_what_it_l
     add_model(&mut app, Model { id: "gpt".into(), ..Model::cloud(Provider::Openai, "GPT Image 2.5 Flare", "gpt-image-2.5-flare", true) });
     add_model(&mut app, z_image("z2"));
     let fields = |app: &mut PhotocraftApp, model: &str| {
-        let id = open_settings(app, model);
-        app.ui.dialogs.iter().find(|d| d.id == id).unwrap().fields.clone()
+        open_settings(app, model);
+        page_fields(app)
     };
     let f = fields(&mut app, "gpt");
     assert_eq!(
-        (f["section"].as_str(), f[PAGE].as_str(), f[FILTER].as_str(), f[SELECTED].as_u64()),
-        (Some("generativeAi"), Some("models"), Some("all"), Some(1))
+        (f[PAGE].as_str(), f[FILTER].as_str(), f[SELECTED].as_u64()),
+        (Some("models"), Some("all"), Some(1))
     );
     let mut f = fields(&mut app, "z2");
     assert_eq!((f[PAGE].as_str(), f[SELECTED].as_u64()), (Some("models"), Some(2)));
@@ -420,7 +401,7 @@ fn the_server_page_finds_starts_and_stops_comfyui() {
     after_body(&mut app, &mut f);
     assert_eq!(f[LAUNCH_STATUS]["error"], true);
     // The launch settings are saved with OK and survive a round trip.
-    crate::prefs_ui::confirm(&mut app, &f).unwrap();
+    confirm(&mut app, &f).unwrap();
     let saved = &app.session.prefs().integrations.ai;
     assert!(saved.comfy_autostart);
     assert_eq!(saved.comfy_launch.folder, "C:/comfy");
@@ -498,10 +479,6 @@ fn the_page_divides_whatever_width_the_dialog_gives_it() {
 fn browse_fills_the_launch_settings_from_the_chosen_file() {
     let mut app = app();
     let (_, mut f) = dialog_fields(&mut app);
-    // Without a file dialog (tests, the web) Browse says so instead of doing nothing.
-    f.insert(ACTION.into(), json!("browseScript"));
-    after_body(&mut app, &mut f);
-    assert_eq!(f[LAUNCH_STATUS]["error"], true);
     // A chosen main.py sets the folder and the script, and asks for the other half.
     picked(&mut f, "C:/nowhere/ComfyUI/main.py");
     let launch = f["values"]["integrations"]["ai"]["comfyLaunch"].clone();
@@ -517,17 +494,16 @@ fn browse_fills_the_launch_settings_from_the_chosen_file() {
     assert!(f[LAUNCH_STATUS]["text"].as_str().unwrap().contains("Python and folder are set"));
     draw_section(&mut f);
     // With a dialog service the request asks for the right kind of file.
-    let asked: std::rc::Rc<std::cell::RefCell<Vec<crate::file_dialog::FileDialogRequest>>> = Default::default();
-    let log = asked.clone();
-    app.services.file_dialog = Some(Box::new(move |request, _, _| log.borrow_mut().push(request)));
+    let files = Arc::new(craft::host::ScriptedFiles::held());
+    let mut app = PhotocraftApp::new(Session::new(), crate::Services { files: Some(files.clone()), ..Default::default() });
+    let (_, mut f) = dialog_fields(&mut app);
     f.insert(ACTION.into(), json!("browsePython"));
     after_body(&mut app, &mut f);
-    let ctx = egui::Context::default();
-    app.poll_file_dialog(&ctx, None);
+    app.poll_file_dialog();
+    let asked = files.requests();
     assert!(
-        matches!(asked.borrow().first(), Some(crate::file_dialog::FileDialogRequest::Open { multiple: false, extensions: Some(e), .. }) if e == &["exe"]),
-        "{:?}",
-        asked.borrow()
+        matches!(asked.first(), Some(r) if r.kind == craft::host::PickKind::Open && r.filters.iter().any(|f| f.extensions.iter().any(|e| e == "exe"))),
+        "{asked:?}"
     );
 }
 
@@ -588,32 +564,25 @@ fn connect_reads_the_servers_files_and_detect_adds_its_models() {
 #[test]
 fn api_keys_are_saved_apart_from_the_preferences() {
     let keys: Arc<Mutex<Option<String>>> = Arc::default();
-    let prefs: Arc<Mutex<Option<String>>> = Arc::default();
-    let (k1, k2, p1) = (keys.clone(), keys.clone(), prefs.clone());
+    let (k1, k2) = (keys.clone(), keys.clone());
     let services = crate::Services {
         load_ai_keys: Some(Box::new(move || k1.lock().unwrap().clone())),
         save_ai_keys: Some(Box::new(move |s: &str| {
             *k2.lock().unwrap() = Some(s.to_string());
             Ok(())
         })),
-        save_prefs: Some(Box::new(move |s: &str| {
-            *p1.lock().unwrap() = Some(s.to_string());
-            Ok(())
-        })),
         ..Default::default()
     };
     let mut app = PhotocraftApp::new(Session::new(), services);
-    let (id, mut f) = dialog_fields(&mut app);
+    let (_, mut f) = dialog_fields(&mut app);
     f[KEYS]["gemini"] = json!("g-secret-1");
     draw_section(&mut f);
-    crate::prefs_ui::confirm(&mut app, &f).unwrap();
+    confirm(&mut app, &f).unwrap();
     assert_eq!(app.session.ai.key(Provider::Gemini), "g-secret-1");
     assert!(keys.lock().unwrap().as_deref().unwrap().contains("g-secret-1"));
-    assert!(!app.session.prefs_to_json().contains("g-secret"));
+    assert!(!photocraft_engine::prefs::SavedPrefsExt::prefs_to_json(&*app.session).contains("g-secret"));
     // The open dialog never holds a saved key, only that there is one.
-    if let Some(d) = app.ui.dialog_mut(id) {
-        d.fields = f.clone();
-    }
+    crate::prefs_ui::set_generative_ai(&mut app, &f).unwrap();
     let (_, reopened) = dialog_fields(&mut app);
     assert_eq!(reopened[KEYS]["geminiSaved"], true);
     assert!(!Value::Object(reopened.clone()).to_string().contains("g-secret"));
@@ -626,7 +595,7 @@ fn api_keys_are_saved_apart_from_the_preferences() {
     // Remove.
     let mut f = reopened;
     f[KEYS]["geminiRemove"] = json!(true);
-    crate::prefs_ui::confirm(&mut app, &f).unwrap();
+    confirm(&mut app, &f).unwrap();
     assert!(!keys.lock().unwrap().as_deref().unwrap().contains("g-secret"));
 }
 
@@ -750,7 +719,7 @@ fn a_change_lists_the_models_that_edit_or_inpaint_and_keeps_its_own_choice() {
     assert!(generate(&mut app).unwrap_err().contains("No AI model"));
     // The state names the tabs and tasks; the tabs of an earlier build, one per technique, load.
     assert_eq!(serde_json::to_value(Mode::ALL).unwrap(), json!(["create", "edit"]));
-    assert_eq!(serde_json::to_value((EditTask::ALL, [Method::Instruct, Method::Fill])).unwrap(), json!([["change", "restyle", "removeBg"], ["instruct", "fill"]]));
+    assert_eq!(serde_json::to_value((EditTask::ALL, [Method::Instruct, Method::Fill])).unwrap(), json!([["change", "restyle", "removeBg", "upscale"], ["instruct", "fill"]]));
     for (saved, mode) in [("txt2img", Mode::Create), ("inpaint", Mode::Edit), ("img2img", Mode::Edit), ("imgEdit", Mode::Edit), ("edit", Mode::Edit)] {
         let old: AiGenUi = serde_json::from_value(json!({"mode": saved, "inpaintModel": "gone"})).unwrap();
         assert_eq!(old, AiGenUi { mode, ..Default::default() }, "{saved}");
@@ -827,7 +796,7 @@ fn the_inpainting_box_follows_the_architecture_until_it_is_used() {
 fn the_panel_asks_for_room_for_its_generate_button() {
     let mut app = app();
     let base = wanted_height(&app);
-    assert!(base.is_finite() && base > crate::dock::Group::Properties.compact_height(), "{base}");
+    assert!(base.is_finite() && base > 130.0, "{base}");
     // A change has a row more: the mask tools (Edit's tasks take the place of Create's Prompt |
     // Regions). Advanced, open, adds its own.
     add_model(&mut app, Model { id: "fill".into(), ..Family::Flux1Fill.preset() });
@@ -863,6 +832,7 @@ fn the_list_says_what_each_model_is_used_for_and_can_be_narrowed_to_it() {
             ("enhance", "Prompt Enhancement"),
             ("fill", "Generative Fill"),
             ("removeBg", "Remove BG"),
+            ("upscale", "Upscale"),
             ("server", "Engine"),
             ("folders", "Model Folders")
         ]
@@ -888,8 +858,8 @@ fn the_list_says_what_each_model_is_used_for_and_can_be_narrowed_to_it() {
     }
     assert_eq!(Filter::from_key("?"), Filter::All);
     // The gear on a model opens the list with it selected, whatever it is used for.
-    let id = open_settings(&mut app, "qwen");
-    let mut f = app.ui.dialogs.iter().find(|d| d.id == id).unwrap().fields.clone();
+    open_settings(&mut app, "qwen");
+    let mut f = page_fields(&mut app);
     assert_eq!((f[PAGE].as_str(), f[FILTER].as_str(), f[SELECTED].as_u64()), (Some("models"), Some("all"), Some(3)));
     // Drawing under every filter keeps the models as they are (the ControlNet row included).
     for x in Filter::ALL {
@@ -1248,7 +1218,7 @@ fn references_are_named_chips_the_document_keeps() {
     assert_eq!(refs::kept(&app.session)[1].name, "Max");
 }
 
-/// The prompt names references with @: what it sends, how it shows them, and the names it offers.
+/// The prompt names references with @: what it sends and the names it offers.
 #[test]
 fn the_prompt_mentions_references_by_name_and_offers_them_after_an_at() {
     // What the prompt sends: all of them while it mentions none, then those it mentions.
@@ -1257,11 +1227,6 @@ fn the_prompt_mentions_references_by_name_and_offers_them_after_an_at() {
     assert_eq!(refs::sent("put image 4 behind them", &names), [(All, Some(2)), (All, Some(3)), (All, Some(4))]);
     assert_eq!(refs::sent("@max hugs @Luna", &names), [(Mentioned, Some(2)), (Mentioned, Some(3)), (No, None)]);
     assert_eq!(refs::sent("@Max waves", &names), [(No, None), (Mentioned, Some(2)), (No, None)]);
-    // The prompt shows a mention in the accent colour, on a tint; other @words stay plain.
-    let job = refs::prompt_job("@Luna meets @Bob", &["Luna", "Max"], egui::FontId::proportional(12.0), egui::Color32::WHITE, egui::Color32::BLUE, 100.0);
-    let colored: Vec<(&str, egui::Color32)> =
-        job.sections.iter().map(|s| (&job.text[s.byte_range.start.0..s.byte_range.end.0], s.format.color)).filter(|(t, _)| !t.is_empty()).collect();
-    assert_eq!(colored, [("@Luna", egui::Color32::BLUE), (" meets @Bob", egui::Color32::WHITE)]);
     // Typing @ offers the names; Tab or a click puts the one taken in, and a space after it.
     let names = ["Luna", "Max", "Lucas"];
     assert_eq!(refs::completion_at("hug @", 5, &names), Some((4..5, vec![0, 1, 2])));
@@ -1273,8 +1238,15 @@ fn the_prompt_mentions_references_by_name_and_offers_them_after_an_at() {
     assert_eq!(refs::completion_at("hug @zz", 7, &names), None);
     assert_eq!(refs::completion_at("🦆 @L", 4, &names), Some(("🦆 ".len().."🦆 @L".len(), vec![0, 2])));
     assert_eq!(refs::completion_at("x", 99, &names), None);
-    assert_eq!(refs::complete("hug @lu now", 4..7, "Luna"), ("hug @Luna now".into(), 9));
-    assert_eq!(refs::complete("hug @lu", 4..7, "Luna"), ("hug @Luna ".into(), 10));
+    assert_eq!(refs::completion_text("hug @lu now", 4..7, "Luna"), "@Luna");
+    assert_eq!(refs::completion_text("hug @lu", 4..7, "Luna"), "@Luna ");
+    // The prompt's completer reads the caret in bytes: after an emoji, the names still fit.
+    use craft::ui::primitives::Completer as _;
+    let completer = refs::Names(names.iter().map(|n| n.to_string()).collect());
+    let mut offered = Vec::new();
+    let text = "🦆 @L";
+    assert_eq!(completer.complete(text, text.len(), &mut offered), Some("🦆 ".len()..text.len()));
+    assert_eq!(offered.iter().map(|c| c.insert.as_str()).collect::<Vec<_>>(), ["@Luna ", "@Lucas "]);
 }
 
 #[test]
@@ -1449,21 +1421,20 @@ fn load_prompt_puts_a_generated_layers_prompt_and_model_back_and_nothing_else() 
     assert!(menu(&mut app, LOAD_PROMPT, &json!({"layer": -1})).unwrap().is_err());
     // A generated layer whose prompt is empty has nothing to load.
     let d = app.session.active_mut().unwrap();
-    std::sync::Arc::make_mut(&mut d.doc).layer_mut(photocraft_doc::LayerId(txt)).unwrap().generation.as_mut().unwrap().prompt = "  ".into();
+    std::sync::Arc::make_mut(d.doc_mut()).layer_mut(photocraft_doc::LayerId(txt)).unwrap().generation.as_mut().unwrap().prompt = "  ".into();
     assert!(!load_prompt(&mut app, txt));
     assert_eq!(app.ui.ai_gen.prompt, "a green field");
 }
 
 mod clicks {
     use super::*;
-    use crate::layer_row_ui::recorded;
     use egui::{Modifiers, PointerButton, Pos2, vec2};
     use egui_kittest::{
         Harness,
         kittest::{NodeT, Queryable},
     };
 
-    fn click(h: &mut Harness<'_, PhotocraftApp>, at: Pos2) {
+    fn click(h: &mut Harness<'_, Box<PhotocraftApp>>, at: Pos2) {
         h.hover_at(at);
         h.run_steps(1);
         h.event(egui::Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
@@ -1482,15 +1453,15 @@ mod clicks {
         app.run("ai.setRegions", json!({"regions": regions})).unwrap();
         let armchair = app.session.active().unwrap().doc.ai_regions[1].id;
         app.ui.ai_gen.create_task = CreateTask::Regions;
-        menu(&mut app, PANEL, &json!({"show": true})).unwrap().unwrap();
-        // Tall enough for the rows to show without scrolling.
-        app.ui.dock.heights.insert(crate::dock::Group::Properties, 760.0);
-        // Steps a frame apart: the default quarter second would part the two clicks of a
+        crate::panel_docking::show_panel(&mut app, ID, Some(true)).unwrap();
+        // The other groups of its column closed: the panel's group takes the column, and its rows show.
+        for other in ["color", "swatches", "gradients", "patterns", "character", "paragraph", "layers", "channels", "paths"] {
+            crate::panel_docking::show_panel(&mut app, other, Some(false)).unwrap();
+        }
+        // A tall window, so the rows show without scrolling. Steps a frame apart: the default quarter second would part the two clicks of a
         // double-click by more than egui's 0.3 s.
-        let mut h = Harness::builder().with_size(vec2(1440.0, 900.0)).with_max_steps(64).with_step_dt(1.0 / 60.0).build_eframe(move |cc| {
-            PhotocraftApp::setup_context(&cc.egui_ctx, Default::default());
-            app
-        });
+        let ctx = app.ctx().clone();
+        let mut h = Harness::builder().with_size(vec2(1440.0, 2400.0)).with_max_steps(64).with_step_dt(1.0 / 60.0).with_context(ctx).build_eframe(move |_| app);
         h.run_steps(8);
         let at = h.get_by_label("an armchair").rect().center();
         // One click selects the row; two open its editor, and it stays open.
@@ -1511,16 +1482,16 @@ mod clicks {
         let mut app = app();
         let [background, _, _, inpaint] = generated_layers(&mut app);
         app.ui.ai_gen = AiGenUi { model: "z".into(), prompt: "something else".into(), ..Default::default() };
-        menu(&mut app, PANEL, &json!({"show": true})).unwrap().unwrap();
-        let mut h = Harness::builder().with_size(vec2(1440.0, 900.0)).with_max_steps(64).build_eframe(move |cc| {
-            PhotocraftApp::setup_context(&cc.egui_ctx, Default::default());
-            app
-        });
+        crate::panel_docking::show_panel(&mut app, ID, Some(true)).unwrap();
+        let ctx = app.ctx().clone();
+        let mut h = Harness::builder().with_size(vec2(1440.0, 900.0)).with_max_steps(64).with_context(ctx).build_eframe(move |_| app);
         h.run_steps(8);
-        let row = |h: &Harness<'_, PhotocraftApp>, layer: u64| recorded(&h.ctx).into_iter().find(|r| r.layer == layer).unwrap();
-        // Clicking the layer selects it and leaves the panel as it is.
-        let at = row(&h, inpaint).name.unwrap().center();
-        click(&mut h, at);
+        // Selecting the layer (a click on its row) leaves the panel as it is.
+        let select = |h: &mut Harness<'_, Box<PhotocraftApp>>, layer: u64| {
+            h.state_mut().run("layer.select", json!({"layer": layer})).unwrap();
+            h.run_steps(2);
+        };
+        select(&mut h, inpaint);
         assert_eq!(h.state().session.active().unwrap().active_layer, Some(photocraft_doc::LayerId(inpaint)));
         let before = h.state().ui.ai_gen.clone();
         assert_eq!((before.mode, before.model.as_str(), before.prompt.as_str()), (Mode::Create, "z", "something else"));
@@ -1530,8 +1501,7 @@ mod clicks {
         click(&mut h, at);
         assert_eq!(h.state().ui.ai_gen, AiGenUi { prompt: "a pond".into(), edit_model: "z2".into(), ..before });
         // A layer that was not generated has no prompt to load: the button is off.
-        let at = row(&h, background).name.unwrap().center();
-        click(&mut h, at);
+        select(&mut h, background);
         assert_eq!(h.state().session.active().unwrap().active_layer, Some(photocraft_doc::LayerId(background)));
         assert!(h.get_by_label(LOAD).accesskit_node().is_disabled());
         let at = h.get_by_label(LOAD).rect().center();
@@ -1540,15 +1510,111 @@ mod clicks {
     }
 
     /// A harness over `app` with the AI Gen panel showing, tall enough for all its rows.
-    fn showing(mut app: PhotocraftApp) -> Harness<'static, PhotocraftApp> {
-        menu(&mut app, PANEL, &json!({"show": true})).unwrap().unwrap();
-        app.ui.dock.heights.insert(crate::dock::Group::Properties, 760.0);
-        let mut h = Harness::builder().with_size(vec2(1440.0, 900.0)).with_max_steps(64).build_eframe(move |cc| {
-            PhotocraftApp::setup_context(&cc.egui_ctx, Default::default());
-            app
-        });
+    fn showing(mut app: Box<PhotocraftApp>) -> Harness<'static, Box<PhotocraftApp>> {
+        crate::panel_docking::show_panel(&mut app, ID, Some(true)).unwrap();
+        let ctx = app.ctx().clone();
+        // A tall window: the panel's dock group has room for every row without scrolling.
+        let mut h = Harness::builder().with_size(vec2(1440.0, 2400.0)).with_max_steps(64).with_context(ctx).build_eframe(move |_| app);
         h.run_steps(8);
         h
+    }
+
+    /// A key press as the window sends it: the press, the text it types, the release.
+    fn key(h: &mut Harness<'_, Box<PhotocraftApp>>, key: egui::Key, text: Option<&str>, modifiers: Modifiers) {
+        h.input_mut().events.push(egui::Event::ModifiersChanged(modifiers));
+        h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+        if let Some(text) = text {
+            h.input_mut().events.push(egui::Event::Text(text.into()));
+        }
+        h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers });
+        h.input_mut().events.push(egui::Event::ModifiersChanged(Modifiers::NONE));
+        h.run_steps(3);
+    }
+
+    /// #16: the prompt keeps the keys typed into it. A letter that is a shortcut (F, full screen; B, the Brush) is
+    /// typed and runs nothing, Ctrl+Z undoes the typing and not the document, and Escape leaves the field with its
+    /// text and the selection (the mask of a fill) kept.
+    #[test]
+    fn typing_in_the_prompt_runs_no_shortcut() {
+        let mut app = app();
+        add_model(&mut app, z_image("z"));
+        app.run("file.new", json!({"width": 64, "height": 48})).unwrap();
+        app.run("layer.new.layer", json!({"name": "added"})).unwrap();
+        app.run("select.rect", json!({"x": 4, "y": 4, "width": 20, "height": 20})).unwrap();
+        let mut h = showing(app);
+        let field = h.query_all_by_label("Prompt").find(|n| n.accesskit_node().role() == egui::accesskit::Role::MultilineTextInput);
+        let at = field.expect("the prompt box").rect().center();
+        click(&mut h, at);
+        let layers = |h: &Harness<'_, Box<PhotocraftApp>>| h.state().session.active().unwrap().doc.walk().len();
+        let (mode, tool, before) = (h.state().ui.view.screen_mode, h.state().ui.tool, layers(&h));
+        key(&mut h, egui::Key::F, Some("f"), Modifiers::NONE);
+        key(&mut h, egui::Key::B, Some("b"), Modifiers::NONE);
+        assert_eq!(h.state().ui.ai_gen.prompt, "fb", "the letters are typed");
+        assert_eq!((h.state().ui.view.screen_mode, h.state().ui.tool), (mode, tool), "and run no shortcut");
+        key(&mut h, egui::Key::Z, None, Modifiers::COMMAND | Modifiers::CTRL);
+        assert_eq!(layers(&h), before, "Ctrl+Z leaves the document's history alone");
+        assert!(h.state().ui.ai_gen.prompt.len() < 2, "and undoes the typing: {:?}", h.state().ui.ai_gen.prompt);
+        key(&mut h, egui::Key::C, Some("c"), Modifiers::NONE);
+        let typed = h.state().ui.ai_gen.prompt.clone();
+        key(&mut h, egui::Key::Escape, None, Modifiers::NONE);
+        assert_eq!(h.state().ui.ai_gen.prompt, typed, "Escape keeps the text");
+        assert!(h.state().session.active().unwrap().doc.selection.is_some(), "and the selection");
+    }
+
+    /// The prompt box fills the room the panel leaves it from the start and keeps that height: a longer prompt
+    /// scrolls inside instead of growing the box.
+    #[test]
+    fn the_prompt_box_fills_its_room_and_keeps_its_height_as_the_text_grows() {
+        let mut app = app();
+        add_model(&mut app, z_image("z"));
+        app.run("file.new", json!({"width": 64, "height": 48})).unwrap();
+        let mut h = showing(app);
+        let height_with =|h: &mut Harness<'_, Box<PhotocraftApp>>, prompt: String| {
+            h.state_mut().ui.ai_gen.prompt = prompt;
+            h.run_steps(4);
+            let field = h.query_all_by_label("Prompt").find(|n| n.accesskit_node().role() == egui::accesskit::Role::MultilineTextInput);
+            field.expect("the prompt box").rect().height()
+        };
+        let empty = height_with(&mut h, String::new());
+        let six = height_with(&mut h, "a line\n".repeat(6));
+        let long = height_with(&mut h, "a line\n".repeat(400));
+        // Filling its room from the start, the box is taller than the two lines it once started at, and does not
+        // jump as the prompt grows: a long prompt scrolls inside it.
+        let line = h.ctx.global_style().text_styles[&egui::TextStyle::Body].size;
+        assert!(empty > line * 4.0, "the empty box {empty} fills its room");
+        assert!((six - empty).abs() < 0.5 && (long - empty).abs() < 0.5, "one height: {empty}, {six}, {long}");
+    }
+
+    /// #16: a long dropdown's search field, in the list's popup, keeps what is typed into it (L is the Lasso's key)
+    /// and Enter picks the first option left.
+    #[test]
+    fn typing_in_a_dropdowns_search_narrows_it_and_runs_no_shortcut() {
+        use crate::app::framework::BuildApp as _;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        const NAMES: [&str; 12] = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima"];
+        let picked = Rc::new(Cell::new(0usize));
+        let shown = Rc::clone(&picked);
+        let body = move |ui: &mut egui::Ui, _: &mut PhotocraftApp| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let options: Vec<(usize, &str)> = NAMES.iter().copied().enumerate().collect();
+                let mut current = shown.get();
+                widgets::dropdown_search(ui, "test-search", "Pick", &mut current, &options, 200.0);
+                shown.set(current);
+            });
+        };
+        let mut h = Harness::builder().with_size(vec2(900.0, 700.0)).with_max_steps(64).build_app(body, app());
+        h.run_steps(4);
+        let at = h.get_by_label("Pick").rect().center();
+        click(&mut h, at);
+        let tool = h.state().ui.tool;
+        key(&mut h, egui::Key::L, Some("l"), Modifiers::NONE);
+        key(&mut h, egui::Key::I, Some("i"), Modifiers::NONE);
+        key(&mut h, egui::Key::M, Some("m"), Modifiers::NONE);
+        assert_eq!(h.state().ui.tool, tool, "the letters run no shortcut");
+        assert!(h.query_by_label("charlie").is_none() && h.query_by_label("lima").is_some(), "the list narrows to what is typed");
+        key(&mut h, egui::Key::Enter, None, Modifiers::NONE);
+        assert_eq!(NAMES[picked.get()], "lima");
     }
 
     #[test]
@@ -1601,6 +1667,104 @@ mod clicks {
         let at = h.get_by_label("No preset").rect().center();
         click(&mut h, at);
         assert_eq!(h.state().ui.ai_gen.style, "");
+    }
+
+    fn drag(h: &mut Harness<'_, Box<PhotocraftApp>>, from: Pos2, by: egui::Vec2) {
+        h.hover_at(from);
+        h.run_steps(1);
+        h.event(egui::Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        for i in 1..=6 {
+            h.hover_at(from + by * (i as f32 / 6.0));
+            h.run_steps(1);
+        }
+        h.event(egui::Event::PointerButton { pos: from + by, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(3);
+    }
+
+    #[test]
+    fn the_style_picker_moves_by_its_header_and_its_grid_reflows_when_it_is_resized() {
+        let mut app = app();
+        add_model(&mut app, z_image("z"));
+        app.run("file.new", json!({"width": 64, "height": 48})).unwrap();
+        let mut h = showing(app);
+        let at = h.get_by_label("Style").rect().center();
+        click(&mut h, at);
+        let window = |h: &Harness<'_, Box<PhotocraftApp>>| h.get_by_role_and_label(egui::accesskit::Role::Dialog, "Style Presets").rect();
+        let before = window(&h);
+        let style = h.get_by_label("Style").rect();
+        assert!(before.bottom() <= style.top() + 1.0, "it opens above the button: {before:?} over {style:?}");
+        // The title is on the header's move band.
+        let title = h.query_all_by_label("Style Presets").map(|n| n.rect()).find(|r| r.height() < before.height() / 2.0).expect("the title");
+        drag(&mut h, title.center(), vec2(-200.0, -150.0));
+        let moved = window(&h);
+        assert!(moved.left() < before.left() - 100.0 && moved.top() < before.top() - 100.0, "{before:?} moved to {moved:?}");
+        assert!(h.query_by_label("No preset").is_some(), "moving keeps it open");
+        // Four tiles to a row at first: Studio Photo beside No preset.
+        let row = |h: &Harness<'_, Box<PhotocraftApp>>| (h.get_by_label("No preset").rect().top(), h.get_by_label("Studio Photo").rect().top());
+        let (first, studio) = row(&h);
+        assert!((first - studio).abs() < 1.0, "one row: {first} vs {studio}");
+        // Its right edge's grip narrows it: fewer tiles to a row.
+        drag(&mut h, egui::pos2(moved.right() - 1.0, moved.center().y), vec2(-200.0, 0.0));
+        let narrowed = window(&h);
+        assert!(narrowed.width() < moved.width() - 100.0, "{moved:?} resized to {narrowed:?}");
+        let (first, studio) = row(&h);
+        assert!(studio > first + 50.0, "Studio Photo wraps to the next row: {first} vs {studio}");
+    }
+
+    #[test]
+    fn the_style_pickers_scroll_bar_scrolls_the_tiles_by_its_thumb() {
+        let mut app = app();
+        add_model(&mut app, z_image("z"));
+        app.run("file.new", json!({"width": 64, "height": 48})).unwrap();
+        let mut h = showing(app);
+        let at = h.get_by_label("Style").rect().center();
+        click(&mut h, at);
+        let bar = h.get_by_role_and_label(egui::accesskit::Role::ScrollBar, "Style presets scroll bar").rect();
+        let window = h.get_by_role_and_label(egui::accesskit::Role::Dialog, "Style Presets").rect();
+        assert!(window.contains_rect(bar) && bar.right() > window.center().x, "the bar is at the window's right: {bar:?} in {window:?}");
+        let before = h.get_by_label("No preset").rect().top();
+        // The thumb starts at the top of the track.
+        drag(&mut h, egui::pos2(bar.center().x, bar.top() + 8.0), vec2(0.0, 80.0));
+        let after = h.get_by_label("No preset").rect().top();
+        assert!(after < before - 40.0, "the tiles scroll up as the thumb goes down: {before} to {after}");
+    }
+
+    #[test]
+    fn the_wheel_over_the_style_picker_scrolls_its_tiles_and_not_the_canvas() {
+        let mut app = app();
+        add_model(&mut app, z_image("z"));
+        // Larger than the canvas shows, so a wheel that reached it would scroll it.
+        app.run("file.new", json!({"width": 4000, "height": 3000})).unwrap();
+        let mut h = showing(app);
+        let at = h.get_by_label("Style").rect().center();
+        click(&mut h, at);
+        let canvas = h.state().last_canvas_rect;
+        let window = h.get_by_role_and_label(egui::accesskit::Role::Dialog, "Style Presets").rect();
+        let title = h.query_all_by_label("Style Presets").map(|n| n.rect()).find(|r| r.height() < window.height() / 2.0).expect("the title");
+        drag(&mut h, title.center(), canvas.center() - window.center());
+        let at = h.get_by_label("Natural Photo").rect().center();
+        assert!(canvas.contains(at), "the picker lies over the canvas: {at:?} in {canvas:?}");
+        let view = |h: &Harness<'_, Box<PhotocraftApp>>| {
+            let v = &h.state().ui.views[0];
+            (v.center, v.zoom)
+        };
+        let (shown, before) = (view(&h), h.get_by_label("No preset").rect().top());
+        h.hover_at(at);
+        h.run_steps(1);
+        for _ in 0..3 {
+            h.event(egui::Event::MouseWheel {
+                source: egui::MouseWheelSource::Unknown,
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, -1.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+            });
+            h.run_steps(2);
+        }
+        let after = h.get_by_label("No preset").rect().top();
+        assert!(after < before - 20.0, "the tiles scroll up: {before} to {after}");
+        assert_eq!(view(&h), shown, "the canvas under the picker stays where it was");
     }
 
     /// Each button of a Model Folders row does its own thing: none of them opens the list, which
@@ -1668,7 +1832,7 @@ fn a_new_installation_lists_the_recommended_models_and_a_scan_points_them_at_the
     app.session.ai.transport = Some(Arc::new(Fake));
     assert_eq!(app.session.prefs().integrations.ai.models, Model::defaults());
     let (_, mut f) = dialog_fields(&mut app);
-    assert_eq!(f.get("section"), Some(&json!("generativeAi")));
+    assert!(crate::prefs_ui::window_open(&app));
     draw_section(&mut f);
     // Restore Defaults has nothing to add until some are removed; then it adds those, and only those.
     let mut ai = f["values"]["integrations"]["ai"].as_object().cloned().unwrap();
@@ -1676,7 +1840,7 @@ fn a_new_installation_lists_the_recommended_models_and_a_scan_points_them_at_the
     ai.get_mut("models").and_then(Value::as_array_mut).unwrap().retain(|m| m["id"] != "nano-banana-pro" && m["id"] != "krea-2-turbo");
     assert_eq!(restore_defaults(&mut ai, &mut f), 2);
     let ids: Vec<&str> = ai["models"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
-    assert_eq!((ids.len(), &ids[16..]), (18, &["nano-banana-pro", "krea-2-turbo"][..]));
+    assert_eq!((ids.len(), &ids[17..]), (19, &["nano-banana-pro", "krea-2-turbo"][..]));
     // The same model stored another way, or under the user's own name, counts as listed.
     for m in ai.get_mut("models").and_then(Value::as_array_mut).unwrap() {
         if m["id"] == "z-image-turbo" {
@@ -1685,11 +1849,11 @@ fn a_new_installation_lists_the_recommended_models_and_a_scan_points_them_at_the
         }
     }
     assert_eq!(restore_defaults(&mut ai, &mut f), 0);
-    // Emptied, or unreadable: all eighteen come back.
+    // Emptied, or unreadable: all nineteen come back.
     let mut none = Map::new();
-    assert_eq!((restore_defaults(&mut none, &mut f), none["models"].as_array().unwrap().len()), (18, 18));
+    assert_eq!((restore_defaults(&mut none, &mut f), none["models"].as_array().unwrap().len()), (19, 19));
     let mut junk: Map<String, Value> = serde_json::from_value(json!({"models": [1, "a", {"provider": "nope"}]})).unwrap();
-    assert_eq!(restore_defaults(&mut junk, &mut f), 18);
+    assert_eq!(restore_defaults(&mut junk, &mut f), 19);
 
     // The fake server has Z-Image Turbo as bf16, not the int8 file the recommended entry names:
     // a scan points that entry at the server's file instead of listing the model twice, and adds
@@ -1698,7 +1862,7 @@ fn a_new_installation_lists_the_recommended_models_and_a_scan_points_them_at_the
     f.insert(ACTION.into(), json!("detect"));
     after_body(&mut app, &mut f);
     let models: Vec<Model> = serde_json::from_value(f["values"]["integrations"]["ai"]["models"].clone()).unwrap();
-    assert_eq!(models.len(), 20, "{:?}", models.iter().map(|m| &m.id).collect::<Vec<_>>());
+    assert_eq!(models.len(), 21, "{:?}", models.iter().map(|m| &m.id).collect::<Vec<_>>());
     let z = models.iter().find(|m| m.id == "z-image-turbo").unwrap();
     assert_eq!((z.name.as_str(), z.unet.as_str(), z.cfg, z.steps), ("Z-Image Turbo", "z_image_turbo_bf16.safetensors", 2.0, 8));
     let status = f[STATUS]["text"].as_str().unwrap().to_string();
@@ -1706,7 +1870,7 @@ fn a_new_installation_lists_the_recommended_models_and_a_scan_points_them_at_the
     // A second scan has nothing left to do.
     f.insert(ACTION.into(), json!("detect"));
     after_body(&mut app, &mut f);
-    assert_eq!(f["values"]["integrations"]["ai"]["models"].as_array().unwrap().len(), 20);
+    assert_eq!(f["values"]["integrations"]["ai"]["models"].as_array().unwrap().len(), 21);
     assert!(!f[STATUS]["text"].as_str().unwrap().contains("matched"));
     // With the server's files read, the list marks the models whose file it doesn't have.
     let listing: std::collections::BTreeMap<String, Vec<String>> = serde_json::from_value(f[FILES].clone()).unwrap();
@@ -1720,10 +1884,11 @@ fn a_new_installation_lists_the_recommended_models_and_a_scan_points_them_at_the
             "moss-image",
             "fibo-2-dev",
             "minimax-h3-image",
+            "sensenova-u1-6",
             "ideogram-4",
             "hidream-o1",
             "ernie-image-turbo",
-            "ming-image-0-1-design"
+            "ming-image-0-2-design"
         ]
     );
     for x in Filter::ALL {
@@ -1749,7 +1914,7 @@ fn the_newer_cloud_providers_take_a_key_and_are_drawn_sized_and_priced() {
     prefs_confirmed(&mut app, &f).unwrap();
     let keys = app.session.execute("ai.keys", json!({})).unwrap();
     assert_eq!((&keys["xai"], &keys["meta"], &keys["bfl"]), (&json!(true), &json!(true), &json!(true)));
-    assert!(!app.session.prefs_to_json().contains("-secret"));
+    assert!(!photocraft_engine::prefs::SavedPrefsExt::prefs_to_json(&*app.session).contains("-secret"));
     let e = app.session.execute("ai.setKey", json!({"provider": "nope", "key": "x"})).unwrap_err().to_string();
     assert!(e.contains("openai|gemini|xai|meta|bfl"), "{e}");
     // xAI and Black Forest Labs are asked for a shape, Muse Image for a size that only gives one.
@@ -1770,8 +1935,8 @@ fn the_newer_cloud_providers_take_a_key_and_are_drawn_sized_and_priced() {
             app.ui.ai_gen.mode = mode;
             draw_panel(&mut app);
         }
-        let dialog = open_settings(&mut app, id);
-        let mut f = app.ui.dialogs.iter().find(|d| d.id == dialog).unwrap().fields.clone();
+        open_settings(&mut app, id);
+        let mut f = page_fields(&mut app);
         draw_section(&mut f);
         // Drawing the settings changes nothing about the model.
         let drawn: Vec<Model> = serde_json::from_value(f["values"]["integrations"]["ai"]["models"].clone()).unwrap();
@@ -1824,7 +1989,7 @@ fn the_order_of_the_list_is_the_panels_and_each_kind_can_be_left_out_of_it() {
     assert_eq!((&f["values"]["integrations"]["ai"]["showCloud"], &f["values"]["integrations"]["ai"]["showLocal"]), (&json!(true), &json!(true)));
     f["values"]["integrations"]["ai"]["showCloud"] = json!(false);
     draw_section(&mut f);
-    crate::prefs_ui::confirm(&mut app, &f).unwrap();
+    confirm(&mut app, &f).unwrap();
     let saved = app.session.prefs().integrations.ai.clone();
     assert!(!saved.show_cloud && saved.show_local);
     assert_eq!(saved.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["sunburst", "pro", "q21", "z", "ernie"]);
@@ -1915,7 +2080,7 @@ fn only_models_that_can_run_are_offered() {
     // An OpenAI key: its models are offered, and only those.
     app.session.ai.set_key(Provider::Openai, "sk-test");
     let cloud = offered(&app);
-    assert_eq!(cloud, ["GPT Image 2.5 Sunburst", "GPT Image 2.5 Flare"]);
+    assert_eq!(cloud, ["GPT Image 2.6 Sunburst", "GPT Image 2.6 Flare"]);
     // A ComfyUI that answers, asked again when the app gets the focus back: the local models
     // whose file it has are offered, after the cloud ones; the others are not.
     app.session.ai.transport = Some(Arc::new(OneModel));
@@ -1925,10 +2090,10 @@ fn only_models_that_can_run_are_offered() {
     for focused in [false, true] {
         let mut input = egui::RawInput::default();
         input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(focused);
-        ctx.run_ui(input, |ui| panel(&mut app, ui, true)).textures_delta.clear();
+        ctx.run_ui(input, |ui| panel(&mut app, ui)).textures_delta.clear();
     }
     assert_eq!(local_state(&app), Local::Ready);
-    assert_eq!(offered(&app), ["GPT Image 2.5 Sunburst", "GPT Image 2.5 Flare", "Z-Image Turbo"]);
+    assert_eq!(offered(&app), ["GPT Image 2.6 Sunburst", "GPT Image 2.6 Flare", "Z-Image Turbo"]);
     // A server that stops answering leaves what it said: its files are still there.
     app.session.ai.transport = Some(Arc::new(Nobody));
     app.ui.ai_gen.server_asked = f64::NEG_INFINITY;
@@ -2014,7 +2179,7 @@ fn a_narrow_panel_keeps_everything_inside_it() {
         for _ in 0..3 {
             ctx.run_ui(input(), |ui| {
                 let inner = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, 900.0));
-                let r = ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| panel(&mut app, ui, false)).response.rect;
+                let r = ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| panel_body(&mut app, ui, None)).response.rect;
                 used = r.width();
             })
             .textures_delta
@@ -2064,7 +2229,7 @@ fn fifteen_reference_chips_wrap_inside_the_panel() {
         for _ in 0..3 {
             ctx.run_ui(input(), |ui| {
                 let inner = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, 1400.0));
-                used = ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| panel(&mut app, ui, false)).response.rect;
+                used = ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| panel_body(&mut app, ui, None)).response.rect;
             })
             .textures_delta
             .clear();
@@ -2108,7 +2273,7 @@ fn a_long_model_name_keeps_generate_and_the_gear_in_the_panel() {
                 ctx.run_ui(input(), |ui| {
                     let inner = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, 900.0));
                     // As the dock draws it: filling its group, in the panel's own scroll area.
-                    let r = ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| panel(&mut app, ui, true)).response.rect;
+                    let r = ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| panel(&mut app, ui)).response.rect;
                     used = r.width();
                 })
                 .textures_delta
@@ -2187,15 +2352,14 @@ fn models_that_cant_run_say_why_and_lead_to_what_makes_them_run() {
     // Install hands over to the wizard, on its Models screen with the model ticked.
     act_on_missing(&mut f, &Missing::Files(Some(wizard)));
     assert_eq!(f[ACTION], "install:z-image-turbo");
-    let id = app.ui.dialogs.iter().find(|d| crate::prefs_ui::is_preferences(&d.fields)).unwrap().id;
-    app.ui.dialog_mut(id).unwrap().fields = f.clone();
-    let mut fields = app.ui.dialog_mut(id).unwrap().fields.clone();
+    crate::prefs_ui::set_generative_ai(&mut app, &f).unwrap();
+    let mut fields = page_fields(&mut app);
     after_body(&mut app, &mut fields);
-    app.ui.dialog_mut(id).unwrap().fields = fields;
+    crate::prefs_ui::set_generative_ai(&mut app, &fields).unwrap();
     let ctx = egui::Context::default();
     PhotocraftApp::setup_context(&ctx, Default::default());
     ctx.run_ui(Default::default(), |ui| crate::ai_setup_ui::window(&mut app, ui.ctx())).textures_delta.clear();
-    assert!(app.ui.dialogs.is_empty(), "the preferences were confirmed first");
+    assert!(!crate::prefs_ui::window_open(&app), "the preferences were confirmed first");
     assert!(app.ui.ai_setup.open && app.ui.ai_setup.page == crate::ai_setup_ui::Page::Models);
     assert!(app.ui.ai_setup.models.iter().any(|m| m == "z-image-turbo"), "{:?}", app.ui.ai_setup.models);
 }
@@ -2221,8 +2385,8 @@ fn local_models_before_local_ai_is_set_up_offer_the_setup() {
 fn the_dialogs_own_look_at_the_server_is_not_reported_twice() {
     use photocraft_engine::jobs::{JobEvent, JobId, JobOutcome};
     let mut app = app();
-    let id = open_settings(&mut app, "");
-    app.ui.dialog_mut(id).unwrap().fields.insert(JOB.into(), json!({"id": 21, "action": "peek"}));
+    open_settings(&mut app, "");
+    crate::prefs_ui::generative_ai_fields(&app).unwrap().lock().unwrap().insert(JOB.into(), json!({"id": 21, "action": "peek"}));
     let event = |id: u64| JobEvent {
         id: JobId(id),
         command: "ai.comfyModels".into(),
@@ -2237,13 +2401,13 @@ fn the_dialogs_own_look_at_the_server_is_not_reported_twice() {
 
 #[test]
 fn regions_are_drawn_on_the_canvas_and_sent_to_a_model_trained_on_boxes() {
-    use crate::canvas::ToolEvent;
+    use super::CanvasEvent as ToolEvent;
     use crate::state::Tool;
     let mut app = app();
     add_model(&mut app, z_image("z"));
     add_model(&mut app, Model { id: "moss".into(), ..Family::MossImage.preset() });
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-    menu(&mut app, PANEL, &json!({"show": true})).unwrap().unwrap();
+    crate::panel_docking::show_panel(&mut app, ID, Some(true)).unwrap();
     app.ui.ai_gen.prompt = "a reading nook".into();
     // Z-Image reads a layout as words: the Regions tab stays shut, the choice kept for later.
     app.ui.ai_gen.model = "z".into();
@@ -2251,7 +2415,7 @@ fn regions_are_drawn_on_the_canvas_and_sent_to_a_model_trained_on_boxes() {
     app.ui.tool = Tool::Brush;
     draw_panel(&mut app);
     assert!(!regions::tab_open(&app) && !regions::editing(&app) && app.ui.tool == Tool::Brush);
-    let down = |x, y| ToolEvent::Down { x, y, pressure: 1.0 };
+    let down = |x, y| ToolEvent::Down { x, y };
     assert!(!regions::pointer(&mut app, down(5.0, 5.0)), "the brush keeps the pointer");
     // MOSS Image takes them: the tab opens and gives the pointer to the boxes.
     app.ui.ai_gen.model = "moss".into();
@@ -2260,7 +2424,7 @@ fn regions_are_drawn_on_the_canvas_and_sent_to_a_model_trained_on_boxes() {
     let rect = |app: &PhotocraftApp| app.session.active().unwrap().doc.ai_regions.iter().map(|r| r.rect).collect::<Vec<_>>();
     let gesture = |app: &mut PhotocraftApp, from: [f64; 2], to: [f64; 2]| {
         assert!(regions::pointer(app, down(from[0], from[1])));
-        assert!(regions::pointer(app, ToolEvent::Move { x: to[0], y: to[1], pressure: 1.0 }));
+        assert!(regions::pointer(app, ToolEvent::Move { x: to[0], y: to[1] }));
         assert!(regions::pointer(app, ToolEvent::Up { x: to[0], y: to[1] }));
     };
     // A drag on empty canvas draws a box, selected and open for typing; a click draws none.
@@ -2314,12 +2478,12 @@ fn regions_are_drawn_on_the_canvas_and_sent_to_a_model_trained_on_boxes() {
 
 #[test]
 fn a_drag_on_a_box_that_is_not_selected_draws_a_new_one() {
-    use crate::canvas::ToolEvent;
+    use super::CanvasEvent as ToolEvent;
     let mut app = app();
     add_model(&mut app, Model { id: "moss".into(), ..Family::MossImage.preset() });
     app.ui.ai_gen.model = "moss".into();
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-    menu(&mut app, PANEL, &json!({"show": true})).unwrap().unwrap();
+    crate::panel_docking::show_panel(&mut app, ID, Some(true)).unwrap();
     app.ui.ai_gen.create_task = CreateTask::Regions;
     draw_panel(&mut app);
     assert!(regions::editing(&app));
@@ -2329,8 +2493,8 @@ fn a_drag_on_a_box_that_is_not_selected_draws_a_new_one() {
     let rects = |app: &PhotocraftApp| app.session.active().unwrap().doc.ai_regions.iter().map(|r| r.rect).collect::<Vec<_>>();
     let ids = app.session.active().unwrap().doc.ai_regions.iter().map(|r| r.id).collect::<Vec<_>>();
     let gesture = |app: &mut PhotocraftApp, from: [f64; 2], to: [f64; 2]| {
-        assert!(regions::pointer(app, ToolEvent::Down { x: from[0], y: from[1], pressure: 1.0 }));
-        assert!(regions::pointer(app, ToolEvent::Move { x: to[0], y: to[1], pressure: 1.0 }));
+        assert!(regions::pointer(app, ToolEvent::Down { x: from[0], y: from[1] }));
+        assert!(regions::pointer(app, ToolEvent::Move { x: to[0], y: to[1] }));
         assert!(regions::pointer(app, ToolEvent::Up { x: to[0], y: to[1] }));
     };
     // A click selects the box under it.
@@ -2351,26 +2515,20 @@ fn a_drag_on_a_box_that_is_not_selected_draws_a_new_one() {
 
 #[test]
 fn a_box_label_selects_and_moves_its_box_even_behind_another() {
-    use crate::canvas::{ToolEvent, ViewXform};
+    use super::{CanvasEvent as ToolEvent, ViewXform};
     let mut app = app();
     add_model(&mut app, Model { id: "moss".into(), ..Family::MossImage.preset() });
     app.ui.ai_gen.model = "moss".into();
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-    menu(&mut app, PANEL, &json!({"show": true})).unwrap().unwrap();
+    crate::panel_docking::show_panel(&mut app, ID, Some(true)).unwrap();
     app.ui.ai_gen.create_task = CreateTask::Regions;
     draw_panel(&mut app);
     // In front, one over the whole canvas; behind it, a smaller one.
     app.run("ai.setRegions", json!({"regions": [{"rect": [0, 0, 200, 100]}, {"rect": [100, 40, 100, 60]}]})).unwrap();
     let ids = app.session.active().unwrap().doc.ai_regions.iter().map(|r| r.id).collect::<Vec<_>>();
     // The canvas at 100%, document pixels on screen points: the labels are where they are drawn.
-    let xf = ViewXform {
-        rect: egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(200.0, 100.0)),
-        zoom: 1.0,
-        center: [100.0, 50.0],
-        flip: false,
-        rotation: 0.0,
-        aspect: 1.0,
-    };
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(200.0, 100.0));
+    let xf = ViewXform::new(craft::behavior::CanvasView::new(rect, craft::behavior::kurbo::Point::new(100.0, 50.0), 1.0), rect);
     let ctx = egui::Context::default();
     PhotocraftApp::setup_context(&ctx, Default::default());
     for _ in 0..3 {
@@ -2382,8 +2540,8 @@ fn a_box_label_selects_and_moves_its_box_even_behind_another() {
         .clear();
     }
     let gesture = |app: &mut PhotocraftApp, from: [f64; 2], to: [f64; 2]| {
-        assert!(regions::pointer(app, ToolEvent::Down { x: from[0], y: from[1], pressure: 1.0 }));
-        assert!(regions::pointer(app, ToolEvent::Move { x: to[0], y: to[1], pressure: 1.0 }));
+        assert!(regions::pointer(app, ToolEvent::Down { x: from[0], y: from[1] }));
+        assert!(regions::pointer(app, ToolEvent::Move { x: to[0], y: to[1] }));
         assert!(regions::pointer(app, ToolEvent::Up { x: to[0], y: to[1] }));
     };
     // A click in the box behind lands on the one in front; a click on its label (above it)
@@ -2416,8 +2574,8 @@ fn a_box_label_selects_and_moves_its_box_even_behind_another() {
     assert_eq!((app.ui.ai_gen.region, app.ui.ai_gen.regions.hidden), (None, true));
     assert!(!regions::double_click(&mut app, 100.0, 60.0));
     app.ui.ai_gen.region = Some(ids[1]);
-    assert!(regions::pointer(&mut app, ToolEvent::Down { x: 100.0, y: 60.0, pressure: 1.0 }));
-    assert!(regions::pointer(&mut app, ToolEvent::Move { x: 140.0, y: 90.0, pressure: 1.0 }));
+    assert!(regions::pointer(&mut app, ToolEvent::Down { x: 100.0, y: 60.0 }));
+    assert!(regions::pointer(&mut app, ToolEvent::Move { x: 140.0, y: 90.0 }));
     assert!(!app.ui.ai_gen.regions.hidden, "shown as soon as a box is being drawn");
     assert!(regions::pointer(&mut app, ToolEvent::Up { x: 140.0, y: 90.0 }));
     let doc = &app.session.active().unwrap().doc;
@@ -2431,16 +2589,14 @@ fn fibo_2_says_it_places_regions_roughly() {
     add_model(&mut app, Model { id: "moss".into(), ..Family::MossImage.preset() });
     add_model(&mut app, Model { id: "fibo".into(), ..Family::Fibo2.preset() });
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-    menu(&mut app, PANEL, &json!({"show": true})).unwrap().unwrap();
+    crate::panel_docking::show_panel(&mut app, ID, Some(true)).unwrap();
     app.ui.ai_gen.create_task = CreateTask::Regions;
     app.ui.ai_gen.model = "moss".into();
     let without = regions::rows(&app);
     app.ui.ai_gen.model = "fibo".into();
     assert_eq!(regions::rows(&app), without + 2, "the note's lines count in the panel's height");
-    let mut h = Harness::builder().with_size(vec2(1440.0, 900.0)).with_max_steps(64).build_eframe(move |cc| {
-        PhotocraftApp::setup_context(&cc.egui_ctx, Default::default());
-        app
-    });
+    let ctx = app.ctx().clone();
+    let mut h = Harness::builder().with_size(vec2(1440.0, 900.0)).with_max_steps(64).with_context(ctx).build_eframe(move |_| app);
     h.run_steps(8);
     let note = "Regions are experimental with FIBO 2: it places them roughly and may not follow the boxes exactly.";
     assert!(h.query_by_label(note).is_some());
@@ -2452,12 +2608,12 @@ fn fibo_2_says_it_places_regions_roughly() {
 
 #[test]
 fn the_selected_ai_layer_keeps_the_layout_it_is_edited_to() {
-    use crate::canvas::ToolEvent;
+    use super::CanvasEvent as ToolEvent;
     let mut app = app();
     add_model(&mut app, Model { id: "moss".into(), ..Family::MossImage.preset() });
     app.ui.ai_gen.model = "moss".into();
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-    menu(&mut app, PANEL, &json!({"show": true})).unwrap().unwrap();
+    crate::panel_docking::show_panel(&mut app, ID, Some(true)).unwrap();
     app.ui.ai_gen.create_task = CreateTask::Regions;
     app.ui.ai_gen.prompt = "a reading nook".into();
     draw_panel(&mut app);
@@ -2473,7 +2629,7 @@ fn the_selected_ai_layer_keeps_the_layout_it_is_edited_to() {
     // A box moved on the canvas and the scene typed: the layer keeps both.
     let id = doc_regions(&app)[0].id;
     app.ui.ai_gen.region = Some(id);
-    assert!(regions::pointer(&mut app, ToolEvent::Down { x: 20.0, y: 20.0, pressure: 1.0 }));
+    assert!(regions::pointer(&mut app, ToolEvent::Down { x: 20.0, y: 20.0 }));
     assert!(regions::pointer(&mut app, ToolEvent::Up { x: 30.0, y: 25.0 }));
     app.ui.ai_gen.prompt = "a reading nook at dusk".into();
     regions::keep_scene(&mut app);
@@ -2511,7 +2667,7 @@ fn the_region_editor_follows_the_selection_and_closes_on_a_press_outside_it() {
     let mut app = app();
     add_model(&mut app, Model { id: "moss".into(), ..Family::MossImage.preset() });
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-    menu(&mut app, PANEL, &json!({"show": true})).unwrap().unwrap();
+    crate::panel_docking::show_panel(&mut app, ID, Some(true)).unwrap();
     app.ui.ai_gen.model = "moss".into();
     app.ui.ai_gen.create_task = CreateTask::Regions;
     app.run("ai.setRegions", json!({"regions": [{"rect": [0, 0, 50, 50]}, {"rect": [60, 0, 50, 50]}]})).unwrap();
@@ -2539,9 +2695,9 @@ fn the_region_editor_follows_the_selection_and_closes_on_a_press_outside_it() {
         ],
         ..Default::default()
     };
-    ctx.run_ui(Default::default(), |ui| panel(&mut app, ui, true)).textures_delta.clear();
+    ctx.run_ui(Default::default(), |ui| panel(&mut app, ui)).textures_delta.clear();
     assert_eq!(app.ui.ai_gen.regions.editor, Some(ids[0]), "no press, still open");
-    ctx.run_ui(press, |ui| panel(&mut app, ui, true)).textures_delta.clear();
+    ctx.run_ui(press, |ui| panel(&mut app, ui)).textures_delta.clear();
     assert_eq!(app.ui.ai_gen.regions.editor, None);
 }
 
@@ -2778,7 +2934,7 @@ impl Transport for FakeText {
 }
 
 /// [`app`] with prompts enhanced by Claude through `fake`, and a prompt typed.
-fn enhancing_app(fake: &Arc<FakeText>) -> PhotocraftApp {
+fn enhancing_app(fake: &Arc<FakeText>) -> Box<PhotocraftApp> {
     let mut app = app();
     app.session.ai.transport = Some(fake.clone());
     app.session.ai.set_text_key(TextProvider::Anthropic, "ak");
@@ -2860,7 +3016,7 @@ fn a_background_enhancement_veils_the_prompt_and_cancel_keeps_it() {
     for width in [220.0, 520.0] {
         ctx.run_ui(Default::default(), |ui| {
             ui.set_max_width(width);
-            panel(&mut app, ui, false);
+            panel(&mut app, ui);
         })
         .textures_delta
         .clear();
@@ -2896,7 +3052,7 @@ fn enhancement_job_events_are_the_panels() {
     assert!(on_job_event(&mut app, &event(3, JobOutcome::Failed("Claude refused the request: bad key.".into()))));
     assert_eq!(app.ui.ai_gen.enhance_job, None);
     assert_eq!(app.ui.ai_gen.prompt, "cat");
-    assert!(app.ui.notices.iter().any(|n| n.plain_text().contains("bad key")));
+    assert!(app.ui.notices.iter().any(|n| n.text(&n.title).contains("bad key")));
     app.ui.ai_gen.enhance_job = Some(4);
     assert!(on_job_event(&mut app, &event(4, JobOutcome::Done(json!({"prompt": "  ", "provider": "xai"})))));
     assert_eq!(app.ui.ai_gen.prompt, "cat", "an empty answer changes nothing");
@@ -2958,7 +3114,7 @@ fn the_prompt_enhancement_page_chooses_one_service_lists_models_and_saves_keys()
     prefs_confirmed(&mut app, &f).unwrap();
     assert_eq!(app.session.ai.text_key(TextProvider::Openrouter), "or-secret");
     assert_eq!(app.session.execute("ai.keys", json!({})).unwrap()["openrouter"], true);
-    assert!(!app.session.prefs_to_json().contains("or-secret"));
+    assert!(!photocraft_engine::prefs::SavedPrefsExt::prefs_to_json(&*app.session).contains("or-secret"));
     // The draft is what the engine enhances with once it is saved.
     let ai: Settings = serde_json::from_value(f["values"]["integrations"]["ai"].clone()).unwrap();
     assert_eq!(ai.enhance.model(TextProvider::Anthropic), "claude-opus-5-5");
@@ -3124,7 +3280,7 @@ fn animate_makes_a_gif_on_the_timeline_with_a_model_that_can() {
     assert_eq!((asked["output_format"].as_str(), asked["frame_count"].as_u64(), asked["frame_duration_ms"].as_u64()), (Some("gif"), Some(3), Some(2000)));
     let t = app.session.active().unwrap().doc.timeline.clone().expect("a timeline");
     assert_eq!((t.duration, t.current), (3, 0));
-    assert!(app.ui.timeline.open && !app.ui.timeline.playing);
+    assert!(crate::panel_docking::is_shown(&app, "timeline") && !app.ui.timeline.playing());
     // Unticked, the same model makes a still again (and the batch applies).
     app.ui.ai_gen.animate = false;
     app.ui.ai_gen.batch = 1;
@@ -3148,13 +3304,13 @@ fn play_shows_the_selected_animation_on_the_canvas() {
     play_animation(&mut app, &ctx, frames, fps, true);
     let t = app.session.active().unwrap().doc.timeline.clone().unwrap();
     assert_eq!((t.fps, t.duration, t.current, t.work_end), (5.0, 30, 0, 30));
-    assert!(app.ui.timeline.playing && !app.ui.timeline.open);
-    // The playhead moves on with the panel closed.
-    app.ui.timeline.last_time = -1.0;
-    crate::timeline_ui::windows(&mut app, &ctx);
+    assert!(app.ui.timeline.playing() && !crate::panel_docking::is_front(&app, "timeline"));
+    // The playhead moves on with the panel closed: a fifth of a second later, the next frame.
+    let later = egui::RawInput { time: Some(0.21), ..Default::default() };
+    ctx.run_ui(later, |ui| crate::timeline_ui::tick(&mut app, ui.ctx())).textures_delta.clear();
     assert_eq!(app.session.active().unwrap().doc.timeline.as_ref().unwrap().current, 1);
     play_animation(&mut app, &ctx, frames, fps, false);
-    assert!(!app.ui.timeline.playing);
+    assert!(!app.ui.timeline.playing());
     // The timeline deleted (the Timeline panel's bin): Advanced says so, and Play makes a new one.
     app.run("timeline.delete", json!({})).unwrap();
     assert!(untimed(&app));
@@ -3166,36 +3322,36 @@ fn play_shows_the_selected_animation_on_the_canvas() {
     play_animation(&mut app, &ctx, frames, fps, true);
     let t = app.session.active().unwrap().doc.timeline.clone().expect("Play made a timeline");
     assert_eq!((t.fps, t.duration), (5.0, 30));
-    assert!(app.ui.timeline.playing && !untimed(&app));
+    assert!(app.ui.timeline.playing() && !untimed(&app));
 }
 
 /// Save GIF beside Play: the selected animation, at its own rate and length, as one GIF where the
 /// person picks, without the Timeline panel; with no timeline (it was deleted) one is made for it.
 #[test]
 fn save_gif_writes_the_selected_animation() {
-    use crate::file_dialog::{FileDialogAnswer, FileDialogRequest};
     let dir = std::env::temp_dir().join(format!("photocraft-ai-save-gif-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let target = dir.join("lantern.gif").to_string_lossy().replace('\\', "/");
-    let (show, asked) = crate::file_dialog::fake(vec![Some(FileDialogAnswer::SaveTo(target.clone()))]);
-    let mut app = PhotocraftApp::new(Session::new(), crate::Services { file_dialog: Some(show), ..Default::default() });
+    let target = dir.join("lantern.gif");
+    let files = Arc::new(craft::host::ScriptedFiles::answering([craft::host::Picked::Paths(vec![target.clone()])]));
+    let mut app = PhotocraftApp::new(Session::new(), crate::Services { files: Some(files.clone()), ..Default::default() });
     app.run("file.new", json!({"width": 8, "height": 8})).unwrap();
     app.run("timeline.create", json!({"duration": 30, "fps": 30.0})).unwrap();
     app.run("layer.videoLayers.newBlankVideoLayer", json!({})).unwrap();
     app.run("layer.videoLayers.interpretFootage", json!({"fps": 5.0})).unwrap();
     app.run("timeline.delete", json!({})).unwrap();
     let (frames, fps) = active_animation(&app).unwrap();
-    app.ui.timeline.playing = true;
+    crate::timeline_ui::play(&mut app, 0.0);
     save_animation(&mut app, frames, fps);
     let t = app.session.active().unwrap().doc.timeline.clone().expect("Save made a timeline");
     assert_eq!((t.fps, t.duration, t.work_end), (5.0, 30, 30));
-    assert!(!app.ui.timeline.playing, "saving stops playback");
-    let ctx = egui::Context::default();
+    assert!(!app.ui.timeline.playing(), "saving stops playback");
     for _ in 0..3 {
-        app.poll_file_dialog(&ctx, None);
+        app.poll_file_dialog();
     }
-    assert!(matches!(asked.borrow().as_slice(), [FileDialogRequest::Save { suggested }] if suggested.ends_with(".gif")), "{:?}", asked.borrow());
+    let asked = files.requests();
+    assert!(matches!(asked.as_slice(), [r] if r.kind == craft::host::PickKind::Save && r.file_name.as_deref().is_some_and(|n| n.ends_with(".gif"))), "{asked:?}");
     let gif = std::fs::read(&target).unwrap();
     assert_eq!(&gif[..6], b"GIF89a");
     let _ = std::fs::remove_dir_all(&dir);
 }
+

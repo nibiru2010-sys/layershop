@@ -18,9 +18,11 @@ use serde_json::{Value, json};
 
 use super::{CreateTask, Mode, tr};
 use crate::PhotocraftApp;
-use crate::canvas::{ToolEvent, ViewXform};
+use super::{CanvasEvent as ToolEvent, ViewXform};
 use crate::state::Tool;
 use crate::theme::Tokens;
+use crate::ai_widgets as widgets;
+use craft::ui::contract::Props as _;
 
 /// How near a corner (screen pixels) a press grabs it to resize.
 const HANDLE_REACH: f32 = 7.0;
@@ -281,13 +283,13 @@ pub(super) fn section(app: &mut PhotocraftApp, ui: &mut egui::Ui, busy: bool, mo
     // The heading: the count, help, then copy, clear and add on the right.
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{} ({})", tr("Regions"), regions.len())).font(crate::theme::medium(12.0)).color(t.text));
-        crate::icons::button(ui, "info", 20.0, false, "").on_hover_ui(|ui| {
+        crate::ai_widgets::icon_button(ui, "info", 20.0, false, "").on_hover_ui(|ui| {
             ui.set_max_width(300.0);
             ui.label(RichText::new(tr(HELP)).size(11.5));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_enabled_ui(!busy, |ui| {
-                if crate::icons::button(ui, "plus", 22.0, false, tr("Add region")).clicked() {
+                if crate::ai_widgets::icon_button(ui, "plus", 22.0, false, tr("Add region")).clicked() {
                     let canvas = app.session.active().map(|d| d.doc.bounds()).unwrap_or_default();
                     let third = |v: u32| i32::try_from(v / 3).unwrap_or(1).max(1);
                     let (w, h) = (third(canvas.width()), third(canvas.height()));
@@ -302,17 +304,17 @@ pub(super) fn section(app: &mut PhotocraftApp, ui: &mut egui::Ui, busy: bool, mo
                     );
                     arm(app);
                 }
-                let clear = ui.add_enabled_ui(!regions.is_empty(), |ui| crate::icons::button(ui, "trash", 22.0, false, tr("Clear all regions"))).inner;
+                let clear = ui.add_enabled_ui(!regions.is_empty(), |ui| crate::ai_widgets::icon_button(ui, "trash", 22.0, false, tr("Clear all regions"))).inner;
                 if clear.clicked() {
                     set_all(app, Vec::new());
                     app.ui.ai_gen.region = None;
                 }
-                if crate::icons::button(ui, "copy", 22.0, false, tr("Click to copy JSON output")).clicked() {
+                if crate::ai_widgets::icon_button(ui, "copy", 22.0, false, tr("Click to copy JSON output")).clicked() {
                     copy_prompt(app, ui.ctx(), model);
                 }
                 let hidden = app.ui.ai_gen.regions.hidden;
                 let (icon, tip) = if hidden { ("eye-off", "Show regions on the canvas") } else { ("eye", "Hide regions on the canvas") };
-                if crate::icons::button(ui, icon, 22.0, hidden, tr(tip)).clicked() {
+                if crate::ai_widgets::icon_button(ui, icon, 22.0, hidden, tr(tip)).clicked() {
                     let st = &mut app.ui.ai_gen.regions;
                     st.hidden = !hidden;
                     st.typing = None;
@@ -355,7 +357,7 @@ pub(super) fn section(app: &mut PhotocraftApp, ui: &mut egui::Ui, busy: bool, mo
             let chip = Rect::from_min_size(rect.left_center() + vec2(4.0, -9.0), vec2(18.0, 18.0));
             ui.painter().rect_filled(chip, 3.0, color32(r.color).gamma_multiply(fade));
             ui.painter().text(chip.center(), egui::Align2::CENTER_CENTER, format!("{}", i + 1), crate::theme::medium(11.0), Color32::from_gray(20));
-            crate::icons::paint(
+            crate::ai_widgets::paint_icon(
                 ui,
                 Rect::from_min_size(chip.right_top() + vec2(5.0, 1.0), vec2(16.0, 16.0)),
                 kind_icon(r.kind),
@@ -393,8 +395,8 @@ pub(super) fn section(app: &mut PhotocraftApp, ui: &mut egui::Ui, busy: bool, mo
             let _ = resp.on_hover_text(tr(tip));
             ui.add_enabled_ui(!busy, |ui| {
                 let open = app.ui.ai_gen.regions.editor == Some(r.id);
-                edit = crate::icons::button(ui, "pencil", 22.0, open, tr("Edit region")).clicked();
-                delete = crate::icons::button(ui, "trash", 22.0, false, tr("Remove region")).clicked();
+                edit = crate::ai_widgets::icon_button(ui, "pencil", 22.0, open, tr("Edit region")).clicked();
+                delete = crate::ai_widgets::icon_button(ui, "trash", 22.0, false, tr("Remove region")).clicked();
             });
             rect
         });
@@ -486,15 +488,11 @@ fn editor(app: &mut PhotocraftApp, ui: &mut egui::Ui, r: &AiRegion, busy: bool, 
                         ui.horizontal_top(|ui| {
                             label(ui, "Prompt");
                             let mut caption = r.caption.clone();
-                            let field = ui.add(
-                                egui::TextEdit::multiline(&mut caption)
-                                    .id(egui::Id::unique("ai-region-caption").with(r.id))
-                                    .hint_text(tr("What goes in this box"))
-                                    .char_limit(photocraft_engine::ai_regions_cmds::MAX_TEXT)
-                                    .desired_rows(2)
-                                    .desired_width(f32::INFINITY),
-                            );
-                            if field.changed() {
+                            let field = widgets::plain("Prompt", &mut caption)
+                                .placeholder(tr("What goes in this box"))
+                                .limit(photocraft_engine::ai_regions_cmds::MAX_TEXT)
+                                .lines(2);
+                            if widgets::show_text(ui, ("ai-region-caption", r.id), 0.0, field).changed {
                                 set(app, r.id, json!({"caption": caption}), Some(format!("ai-region-caption-{}", r.id)));
                             }
                         });
@@ -529,13 +527,8 @@ fn editor(app: &mut PhotocraftApp, ui: &mut egui::Ui, r: &AiRegion, busy: bool, 
                             ui.horizontal(|ui| {
                                 label(ui, "Words");
                                 let mut words = r.text.clone();
-                                let field = ui.add(
-                                    egui::TextEdit::singleline(&mut words)
-                                        .id(egui::Id::unique("ai-region-words").with(r.id))
-                                        .hint_text(tr("The exact words"))
-                                        .desired_width(f32::INFINITY),
-                                );
-                                if field.changed() {
+                                let field = widgets::plain("Words", &mut words).placeholder(tr("The exact words"));
+                                if widgets::show_text(ui, ("ai-region-words", r.id), 0.0, field).changed {
                                     set(app, r.id, json!({"text": words}), Some(format!("ai-region-words-{}", r.id)));
                                 }
                             });
@@ -564,7 +557,7 @@ fn editor(app: &mut PhotocraftApp, ui: &mut egui::Ui, r: &AiRegion, busy: bool, 
                         ui.horizontal(|ui| {
                             let mut fill = r.fill;
                             let (rect, _) = ui.allocate_exact_size(vec2(label_w, 22.0), egui::Sense::hover());
-                            let check = ui.put(rect, |ui: &mut egui::Ui| crate::widgets::checkbox(ui, &mut fill, tr("Fill")));
+                            let check = ui.put(rect, |ui: &mut egui::Ui| crate::ai_widgets::checkbox(ui, &mut fill, tr("Fill")));
                             if check.changed() {
                                 set(app, r.id, json!({"fill": fill}), None);
                             }
@@ -575,7 +568,7 @@ fn editor(app: &mut PhotocraftApp, ui: &mut egui::Ui, r: &AiRegion, busy: bool, 
                                     ui.add_sized(vec2(34.0, 18.0), egui::Label::new(pct));
                                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                         let mut v = r.fill_opacity.clamp(0.0, 1.0) * 100.0;
-                                        let resp = crate::widgets::slider(ui, &mut v, 0.0..=60.0, None).on_hover_text(tr("Fill opacity"));
+                                        let resp = crate::ai_widgets::slider(ui, &mut v, 0.0..=60.0, None).on_hover_text(tr("Fill opacity"));
                                         if resp.changed() {
                                             set(
                                                 app,
@@ -763,6 +756,12 @@ pub fn pointer(app: &mut PhotocraftApp, ev: ToolEvent) -> bool {
     true
 }
 
+/// The pointer's gesture was cancelled (another window took it, Escape): the box being drawn,
+/// moved or resized is dropped, and the boxes stay as they were.
+pub(crate) fn cancel_drag(app: &mut PhotocraftApp) {
+    app.ui.ai_gen.regions.drag = None;
+}
+
 /// A double-click on the canvas: on a box being edited, type its description.
 pub fn double_click(app: &mut PhotocraftApp, x: f64, y: f64) -> bool {
     if !editing(app) || app.ui.ai_gen.regions.hidden {
@@ -899,21 +898,14 @@ fn type_caption(app: &mut PhotocraftApp, ctx: &egui::Context, xf: &ViewXform, r:
         egui::Frame::new().fill(Color32::from_black_alpha(225)).stroke(Stroke::new(1.0, color32(r.color))).corner_radius(3.0).inner_margin(4.0).show(
             ui,
             |ui| {
-                let field = ui.add(
-                    egui::TextEdit::multiline(&mut caption)
-                        .id(egui::Id::unique("ai-region-caption").with(r.id))
-                        .hint_text(tr("Describe what goes here"))
-                        .desired_width(width)
-                        .desired_rows(2)
-                        .frame(egui::Frame::NONE)
-                        .text_color(Color32::from_gray(245)),
-                );
+                // Ctrl+Enter submits; Escape, like a click elsewhere, leaves the field.
+                let mut field = widgets::plain("Prompt", &mut caption).placeholder(tr("Describe what goes here")).lines(2).submits();
                 if focus {
-                    field.request_focus();
+                    field = field.request_focus(craft::ui::runtime::focus::FocusRequest::Take);
                 }
-                changed = field.changed();
-                let keys = ui.input(|i| i.key_pressed(egui::Key::Escape) || (i.key_pressed(egui::Key::Enter) && i.modifiers.command));
-                done = keys || (field.lost_focus() && !focus);
+                let field = widgets::show_text(ui, ("ai-region-typing", r.id), width, field);
+                changed = field.changed;
+                done = field.submitted || (field.left && !focus);
                 let hint = egui::RichText::new(tr("Esc or Ctrl+Enter when done")).size(10.5).color(t.text_faint);
                 ui.label(hint);
             },
