@@ -21,7 +21,9 @@ use craft::update::release::Release;
 use craft::update::updater::CheckSource;
 use serde_json::Value;
 
-/// The GitHub repository this build reads releases from: this fork, not its upstream.
+/// The GitHub repository this build reads releases from: this fork, not its upstream. Only the
+/// guard test names it; [`FEED`] and [`RELEASES`] spell it out, since they must be literals.
+#[cfg(test)]
 pub const REPO: &str = "nibiru2010-sys/layershop";
 
 /// Every release of this fork, newest first.
