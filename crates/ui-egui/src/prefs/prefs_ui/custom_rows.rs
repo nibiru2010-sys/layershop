@@ -3,8 +3,9 @@
 //! (`craft::automation::ui::agents`), drawn whole on the desktop. Every row edits the window's draft; nothing is
 //! written before Apply or OK.
 
+use craft::behavior::NumberCodec;
 use craft::theme::variant::Tone;
-use craft::theme::{ModeChoice, ThemeId};
+use craft::theme::{ModeChoice, Size, ThemeId};
 use craft::theme_store::ui::AppearancePage;
 use craft::theme_store::{SelectionChange, SuiteView};
 use craft::ui::buttons::Button;
@@ -15,10 +16,10 @@ use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::patterns::preferences::PathSetting;
 use craft::ui::pickers::Select;
-use craft::ui::runtime::env::system_appearance;
+use craft::ui::runtime::env::{Env, system_appearance};
 use craft::ui::sections::Section;
 use craft::ui::style::TypeRole;
-use craft::ui::text::{NumberField, TextField};
+use craft::ui::text::{NumberField, TextField, TextWords};
 use serde_json::{Value, json};
 
 use super::fields::{PrefPages, choice_label};
@@ -36,6 +37,8 @@ const APPEARANCE_MODE: &str = "interface.appearanceMode";
 const LIGHT_THEME: &str = "interface.lightTheme";
 const DARK_THEME: &str = "interface.darkTheme";
 const FAVORITE_THEMES: &str = "interface.favoriteThemes";
+const DENSITY: &str = "interface.density";
+const RAW_RESOLUTION: &str = "rawDefaults.resolution";
 /// The page agents' settings live on, drawn whole by [`craft::automation::ui::agents::AgentsPage`].
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) const AGENTS_PAGE: &str = "integrations";
@@ -91,21 +94,22 @@ impl PrefsCustom {
 /// leaves, read as `photocraft_aigen::Settings` (what the preferences store).
 #[cfg(not(target_arch = "wasm32"))]
 fn generative_ai_page(ui: &mut egui::Ui, draft: &mut SettingsDraft, fields: &mut serde_json::Map<String, Value>) {
-    // A measuring run of the window takes no input: the page's plain egui widgets would act on a
-    // click in it and again in the run that shows them.
-    if craft::ui::runtime::measure::active(ui.ctx()) {
-        ui.disable();
-    }
-    let page = super::fields::GENERATIVE_AI_PAGE;
-    let current: Value = draft.get(page).unwrap_or_else(|| json!({}));
-    super::dialogs::sync_generative_ai(fields, &current);
-    let mut integrations = fields.get("values").and_then(|v| v.get("integrations")).and_then(Value::as_object).cloned().unwrap_or_default();
     // The page lays itself out in a height of its own: its list and the selected model's settings
     // side by side, each scrolling by itself. The window sizes a custom page to its content, so the
     // height comes from the app's window: what is left under the page's top once the window's
     // margins, the Reset Section row and the OK / Cancel row are taken off.
     let room = ui.ctx().content_rect().bottom() - ui.cursor().top() - 190.0;
     let height = if room.is_finite() { room.clamp(240.0, 2000.0) } else { 480.0 };
+    // A measuring run of the window, in the same pass as the run that shows it, only learns the page's size: drawing
+    // its plain egui widgets there too would give every one of them a second use of its id and act on a click twice.
+    if craft::ui::runtime::measure::active(ui.ctx()) {
+        ui.allocate_space(egui::vec2(ui.available_width(), height));
+        return;
+    }
+    let page = super::fields::GENERATIVE_AI_PAGE;
+    let current: Value = draft.get(page).unwrap_or_else(|| json!({}));
+    super::dialogs::sync_generative_ai(fields, &current);
+    let mut integrations = fields.get("values").and_then(|v| v.get("integrations")).and_then(Value::as_object).cloned().unwrap_or_default();
     crate::ai_gen_ui::prefs_section(ui, &mut integrations, fields, height);
     if let Some(edited) = integrations.get("ai").cloned() {
         fields.insert("values".into(), json!({"integrations": {"ai": edited.clone()}}));
@@ -131,6 +135,7 @@ impl CustomSettings<PrefPages> for PrefsCustom {
             "tools.pressureCurve" => pressure_curve_row(ui, draft),
             "tools.tabletInput" => tablet_input_row(ui, draft),
             APPEARANCE_MODE => self.appearance_row(ui, draft),
+            RAW_RESOLUTION => raw_resolution_row(ui, draft),
             _ => {}
         }
         false
@@ -192,6 +197,36 @@ fn choose(ui: &mut egui::Ui, label: &str, salt: &'static str, current: String, o
 /// The choices a preference path lists, with their shown labels.
 fn choices_of(path: &str) -> Vec<(String, String)> {
     prefs::choices(path).unwrap_or(&[]).iter().map(|o| (o.to_string(), choice_label(o))).collect()
+}
+
+/// Where [`raw_resolution_row`] leaves the message of a value it clamped, in the frame's memory: the row has no app to
+/// open an alert on, so the window takes the message after its pass.
+pub(super) fn range_alert_id() -> egui::Id {
+    egui::Id::unique("photocraft.preferences.range-alert")
+}
+
+/// RAW Defaults › Resolution: whole numbers within [`prefs::RawDefaults::RESOLUTION`], as the reference application's
+/// field takes them (#18027). A typed comma is dropped, so "72,5" is 725. A typed value past the range keeps the
+/// closest end and leaves the message that says so under [`range_alert_id`].
+fn raw_resolution_row(ui: &mut egui::Ui, draft: &mut SettingsDraft) {
+    let (lo, hi) = prefs::RawDefaults::RESOLUTION.into_inner();
+    let (lo, hi) = (f64::from(lo), f64::from(hi));
+    let stored: u32 = draft.get(RAW_RESOLUTION).unwrap_or_else(|| prefs::RawDefaults::default().resolution);
+    let start = f64::from(stored);
+    let env = Env::of(ui);
+    // The reader's expressions and relative input stay; only the comma goes before it reads.
+    let reader = env.units().reader(None);
+    let codec = NumberCodec::new(reader.clone(), 0).parse_with(move |text| reader.read(&text.replace(',', ""), Some(start)).ok());
+    let shown = NumberField::new(tl!("Resolution"), Bind::given(Some(start))).range(lo..=hi).step(1.0).codec(codec).show(ui);
+    if let Some(next) = shown.edit.events.landed().cloned().flatten() {
+        draft.set(RAW_RESOLUTION, &(next.round().clamp(lo, hi) as u32));
+    }
+    if shown.out_of_range.is_some() {
+        // The sentence of a value with a unit: the reference words this field's alert with "A value".
+        let (low, high) = (env.units().number(lo, 0..=0), env.units().number(hi, 0..=0));
+        let message = env.words::<TextWords>().range_value.fill(&[("low", low.as_str()), ("high", high.as_str())]);
+        ui.data_mut(|data| data.insert_temp(range_alert_id(), message));
+    }
 }
 
 /// A checkbox enabling a 1–95 % field; off stores no value.
@@ -305,7 +340,12 @@ impl PrefsCustom {
             Some("dark") => ModeChoice::Dark,
             _ => ModeChoice::System,
         };
-        let shown = SelectionChange { mode: Some(mode), theme_light: theme(LIGHT_THEME), theme_dark: theme(DARK_THEME), ..Default::default() };
+        let size = match draft.get::<String>(DENSITY).as_deref() {
+            Some("comfortable") => Size::Comfortable,
+            _ => Size::Compact,
+        };
+        let shown =
+            SelectionChange { mode: Some(mode), theme_light: theme(LIGHT_THEME), theme_dark: theme(DARK_THEME), size: Some(size), ..Default::default() };
         let mut change = shown.clone();
         let favorites: Vec<ThemeId> = draft.get::<Vec<String>>(FAVORITE_THEMES).unwrap_or_default().iter().filter_map(|s| ThemeId::parse(s).ok()).collect();
         // Unknown OS answer previews light, which is what Auto resolves to then.
@@ -329,6 +369,11 @@ impl PrefsCustom {
                 && let Some(id) = &change.theme_dark
             {
                 draft.set(DARK_THEME, &id.as_str());
+            }
+            if change.size != shown.size
+                && let Some(size) = change.size
+            {
+                draft.set(DENSITY, &if size == Size::Comfortable { "comfortable" } else { "compact" });
             }
         }
         if let Some(id) = out.favorite_toggled {
@@ -437,3 +482,6 @@ fn tablet_input_row(ui: &mut egui::Ui, draft: &mut SettingsDraft) {
     );
     help(ui, tl!("Applies at next launch."));
 }
+
+#[cfg(test)]
+mod raw_resolution_alert_tests;
